@@ -1,0 +1,4618 @@
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'constants/app_constants.dart';
+import 'utils/validators.dart';
+import 'utils/logger.dart';
+import 'utils/error_handler.dart';
+import 'utils/dialog_util.dart';
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp();
+
+  // Initialize notifications - MUST await to ensure handlers are ready
+  await NotificationService().initializeNotifications();
+
+  // Note: LocalNotificationHandler will be initialized in HomeScreen
+  // because it needs BuildContext for navigation on notification tap
+
+  runApp(const SteveFinder());
+}
+
+// ============== SAFE ZONE MODEL ==============
+class SafeZone {
+  final String id;
+  final String name;
+  final String type; // 'home', 'work', 'custom'
+  final double latitude;
+  final double longitude;
+  final double radiusMeters; // Zone radius in meters
+  final DateTime createdAt;
+  final bool isActive;
+
+  SafeZone({
+    required this.id,
+    required this.name,
+    required this.type,
+    required this.latitude,
+    required this.longitude,
+    required this.radiusMeters,
+    required this.createdAt,
+    this.isActive = true,
+  });
+
+  // Convert to Firestore document
+  Map<String, dynamic> toMap() {
+    return {
+      'id': id,
+      'name': name,
+      'type': type,
+      'latitude': latitude,
+      'longitude': longitude,
+      'radiusMeters': radiusMeters,
+      'createdAt': createdAt,
+      'isActive': isActive,
+    };
+  }
+
+  // Create SafeZone from Firestore document
+  factory SafeZone.fromMap(Map<String, dynamic> map) {
+    return SafeZone(
+      id: map['id'] ?? '',
+      name: map['name'] ?? 'Unknown',
+      type: map['type'] ?? 'custom',
+      latitude: map['latitude'] ?? 0.0,
+      longitude: map['longitude'] ?? 0.0,
+      radiusMeters: map['radiusMeters'] ?? 100.0,
+      createdAt: map['createdAt']?.toDate() ?? DateTime.now(),
+      isActive: map['isActive'] ?? true,
+    );
+  }
+
+  // Check if a position is within this zone
+  Future<bool> isPositionInZone(Position position) async {
+    final distance = Geolocator.distanceBetween(
+      latitude,
+      longitude,
+      position.latitude,
+      position.longitude,
+    );
+    return distance <= radiusMeters;
+  }
+
+  @override
+  String toString() =>
+      'SafeZone(name: $name, type: $type, radius: $radiusMeters m)';
+}
+
+// ============== GEOFENCE EVENT MODEL ==============
+class GeofenceEvent {
+  final String id;
+  final String zoneId;
+  final String zoneName;
+  final String eventType; // 'entry' or 'exit'
+  final DateTime timestamp;
+  final double latitude;
+  final double longitude;
+
+  GeofenceEvent({
+    required this.id,
+    required this.zoneId,
+    required this.zoneName,
+    required this.eventType,
+    required this.timestamp,
+    required this.latitude,
+    required this.longitude,
+  });
+
+  Map<String, dynamic> toMap() {
+    return {
+      'id': id,
+      'zoneId': zoneId,
+      'zoneName': zoneName,
+      'eventType': eventType,
+      'timestamp': timestamp,
+      'latitude': latitude,
+      'longitude': longitude,
+    };
+  }
+
+  factory GeofenceEvent.fromMap(Map<String, dynamic> map) {
+    return GeofenceEvent(
+      id: map['id'] ?? '',
+      zoneId: map['zoneId'] ?? '',
+      zoneName: map['zoneName'] ?? 'Unknown',
+      eventType: map['eventType'] ?? 'entry',
+      timestamp: map['timestamp']?.toDate() ?? DateTime.now(),
+      latitude: map['latitude'] ?? 0.0,
+      longitude: map['longitude'] ?? 0.0,
+    );
+  }
+}
+
+// ============== LOCATION SERVICE ==============
+class LocationService {
+  static final LocationService _instance = LocationService._internal();
+
+  factory LocationService() {
+    return _instance;
+  }
+
+  LocationService._internal();
+
+  Stream<Position>? _positionStream;
+  Timer? _locationSyncTimer;
+  Position? _lastKnownPosition;
+  final FirebaseService _firebaseService = FirebaseService();
+
+  Future<bool> requestLocationPermission() async {
+    final permission = await Geolocator.checkPermission();
+    if (permission == LocationPermission.denied) {
+      final result = await Geolocator.requestPermission();
+      return result == LocationPermission.always ||
+          result == LocationPermission.whileInUse;
+    } else if (permission == LocationPermission.deniedForever) {
+      await Geolocator.openLocationSettings();
+      return false;
+    }
+    return true;
+  }
+
+  Future<Position?> getCurrentLocation() async {
+    try {
+      final hasPermission = await requestLocationPermission();
+      if (!hasPermission) return null;
+
+      final position = await Geolocator.getCurrentPosition(
+        desiredAccuracy: LocationAccuracy.high,
+      );
+      _lastKnownPosition = position;
+      return position;
+    } catch (e) {
+      Logger.error('Error getting current location', e);
+      return null;
+    }
+  }
+
+  Stream<Position> getLocationStream() {
+    _positionStream ??= Geolocator.getPositionStream(
+      locationSettings: const LocationSettings(
+        accuracy: LocationAccuracy.high,
+        distanceFilter: 10, // Update every 10 meters
+      ),
+    );
+    return _positionStream!;
+  }
+
+  Future<double> calculateDistance(
+    double lat1,
+    double lon1,
+    double lat2,
+    double lon2,
+  ) async {
+    return Geolocator.distanceBetween(lat1, lon1, lat2, lon2);
+  }
+
+  // Real-time location sync - updates Firestore every 30 seconds
+  Future<void> startContinuousLocationUpdates() async {
+    Logger.info('Starting continuous location updates');
+
+    // Stop any existing timer
+    _locationSyncTimer?.cancel();
+
+    // Get initial location
+    final initialLocation = await getCurrentLocation();
+    if (initialLocation != null) {
+      await _firebaseService.updateUserLocation(
+        initialLocation.latitude,
+        initialLocation.longitude,
+      );
+      _lastKnownPosition = initialLocation;
+    }
+
+    // Listen to location stream and update with timer
+    getLocationStream().listen(
+      (Position position) {
+        _lastKnownPosition = position;
+        Logger.debug(
+          'Location updated locally: ${position.latitude}, ${position.longitude}',
+        );
+      },
+      onError: (error) {
+        Logger.error('Location stream error', error);
+      },
+    );
+
+    // Sync to Firestore every 30 seconds
+    _locationSyncTimer = Timer.periodic(const Duration(seconds: 30), (
+      timer,
+    ) async {
+      final position = _lastKnownPosition;
+      if (position != null) {
+        try {
+          await _firebaseService.updateUserLocation(
+            position.latitude,
+            position.longitude,
+          );
+          Logger.debug(
+            'Location synced to Firestore: ${position.latitude}, ${position.longitude}',
+          );
+
+          // Check geofences every sync
+          await checkGeofences();
+        } catch (e) {
+          final appError = ErrorHandler.categorizeError(
+            e,
+            context: 'location_sync',
+          );
+          Logger.error('Error syncing location: ${appError.userMessage}', e);
+          // Don't re-throw here as location sync is background - just log it
+        }
+      }
+    });
+  }
+
+  // Stop continuous location updates
+  void stopContinuousLocationUpdates() {
+    Logger.info('Stopping continuous location updates');
+    _locationSyncTimer?.cancel();
+    _locationSyncTimer = null;
+    _lastKnownPosition = null;
+  }
+
+  // Get last known position
+  Position? getLastKnownPosition() {
+    return _lastKnownPosition;
+  }
+
+  // Check geofence boundaries and trigger alerts
+  Future<void> checkGeofences() async {
+    final position = _lastKnownPosition;
+    if (position == null) return;
+
+    try {
+      final safeZones = await _firebaseService.getUserSafeZones();
+
+      for (final zone in safeZones) {
+        final isInZone = await zone.isPositionInZone(position);
+        final wasInZone = await _firebaseService.wasUserInZone(zone.id);
+
+        // Zone entry detected
+        if (isInZone && !wasInZone) {
+          await _handleZoneEntry(zone, position);
+        }
+        // Zone exit detected
+        else if (!isInZone && wasInZone) {
+          await _handleZoneExit(zone, position);
+        }
+      }
+    } catch (e) {
+      Logger.error('Error checking geofences', e);
+    }
+  }
+
+  // Handle zone entry
+  Future<void> _handleZoneEntry(SafeZone zone, Position position) async {
+    Logger.info('ZONE ENTRY: Entered ${zone.name} (${zone.type})');
+
+    // Update zone entry status
+    await _firebaseService.updateZoneEntryStatus(zone.id, true);
+
+    // Record geofence event
+    final event = GeofenceEvent(
+      id: DateTime.now().millisecondsSinceEpoch.toString(),
+      zoneId: zone.id,
+      zoneName: zone.name,
+      eventType: 'entry',
+      timestamp: DateTime.now(),
+      latitude: position.latitude,
+      longitude: position.longitude,
+    );
+    await _firebaseService.recordGeofenceEvent(event);
+
+    // Trigger notification
+    await LocalNotificationHandler().showNotification(
+      'Entered ${zone.name}',
+      'You entered ${zone.type} zone',
+      id: zone.id.hashCode,
+    );
+  }
+
+  // Handle zone exit
+  Future<void> _handleZoneExit(SafeZone zone, Position position) async {
+    Logger.info('ZONE EXIT: Exited ${zone.name} (${zone.type})');
+
+    // Update zone exit status
+    await _firebaseService.updateZoneEntryStatus(zone.id, false);
+
+    // Record geofence event
+    final event = GeofenceEvent(
+      id: DateTime.now().millisecondsSinceEpoch.toString(),
+      zoneId: zone.id,
+      zoneName: zone.name,
+      eventType: 'exit',
+      timestamp: DateTime.now(),
+      latitude: position.latitude,
+      longitude: position.longitude,
+    );
+    await _firebaseService.recordGeofenceEvent(event);
+
+    // Trigger notification
+    await LocalNotificationHandler().showNotification(
+      'Exited ${zone.name}',
+      'You left ${zone.type} zone',
+      id: zone.id.hashCode,
+    );
+  }
+}
+
+// ============== FIREBASE SERVICE ==============
+class FirebaseService {
+  static final FirebaseService _instance = FirebaseService._internal();
+
+  factory FirebaseService() {
+    return _instance;
+  }
+
+  FirebaseService._internal();
+
+  final _auth = FirebaseAuth.instance;
+  final _firestore = FirebaseFirestore.instance;
+
+  // Auth methods
+  Future<UserCredential?> signUpWithEmail(
+    String email,
+    String password,
+    String fullName,
+  ) async {
+    try {
+      final userCredential = await _auth.createUserWithEmailAndPassword(
+        email: email,
+        password: password,
+      );
+
+      // Store user data in Firestore
+      final user = userCredential.user;
+      if (user != null) {
+        await _firestore.collection('users').doc(user.uid).set({
+          'email': email,
+          'fullName': fullName,
+          'createdAt': FieldValue.serverTimestamp(),
+          'latitude': 0.0,
+          'longitude': 0.0,
+        });
+        Logger.info('User registered: ${user.uid}');
+      }
+
+      return userCredential;
+    } catch (e) {
+      final appError = ErrorHandler.categorizeError(e, context: 'signup');
+      Logger.error('Sign up error: ${appError.userMessage}', e);
+      rethrow; // Re-throw so UI layer can display the user-friendly message
+    }
+  }
+
+  Future<UserCredential?> loginWithEmail(String email, String password) async {
+    try {
+      return await _auth.signInWithEmailAndPassword(
+        email: email,
+        password: password,
+      );
+    } catch (e) {
+      final appError = ErrorHandler.categorizeError(e, context: 'login');
+      Logger.error('Login error: ${appError.userMessage}', e);
+      rethrow;
+    }
+  }
+
+  Future<void> logout() async {
+    await _auth.signOut();
+  }
+
+  User? getCurrentUser() {
+    return _auth.currentUser;
+  }
+
+  // Location tracking
+  Future<void> updateUserLocation(double latitude, double longitude) async {
+    try {
+      final user = _auth.currentUser;
+      if (user != null) {
+        await _firestore.collection('users').doc(user.uid).update({
+          'latitude': latitude,
+          'longitude': longitude,
+          'lastLocationUpdate': FieldValue.serverTimestamp(),
+        });
+      }
+    } catch (e) {
+      Logger.error('Error updating location', e);
+    }
+  }
+
+  // Emergency contacts
+  Future<void> addEmergencyContact(
+    String contactName,
+    String phoneNumber,
+  ) async {
+    try {
+      final user = _auth.currentUser;
+      if (user != null) {
+        await _firestore
+            .collection('users')
+            .doc(user.uid)
+            .collection('emergencyContacts')
+            .add({
+              'name': contactName,
+              'phone': phoneNumber,
+              'addedAt': FieldValue.serverTimestamp(),
+            });
+      }
+    } catch (e) {
+      Logger.error('Error adding emergency contact', e);
+    }
+  }
+
+  Future<void> removeEmergencyContact(String contactId) async {
+    try {
+      final user = _auth.currentUser;
+      if (user != null) {
+        await _firestore
+            .collection('users')
+            .doc(user.uid)
+            .collection('emergencyContacts')
+            .doc(contactId)
+            .delete();
+      }
+    } catch (e) {
+      Logger.error('Error removing emergency contact', e);
+    }
+  }
+
+  Stream<QuerySnapshot> getEmergencyContacts() {
+    final user = _auth.currentUser;
+    if (user != null) {
+      return _firestore
+          .collection('users')
+          .doc(user.uid)
+          .collection('emergencyContacts')
+          .snapshots();
+    }
+    return const Stream.empty();
+  }
+
+  // SOS Alert
+  Future<void> sendSOSAlert(double latitude, double longitude) async {
+    try {
+      final user = _auth.currentUser;
+      if (user != null) {
+        // Get emergency contacts
+        final contacts = await _firestore
+            .collection('users')
+            .doc(user.uid)
+            .collection('emergencyContacts')
+            .get();
+
+        // Create SOS record
+        await _firestore.collection('sosAlerts').add({
+          'userId': user.uid,
+          'latitude': latitude,
+          'longitude': longitude,
+          'timestamp': FieldValue.serverTimestamp(),
+          'contactsNotified': contacts.docs.length,
+        });
+        Logger.info('SOS alert sent to ${contacts.docs.length} contacts');
+      }
+    } catch (e) {
+      final appError = ErrorHandler.categorizeError(e, context: 'sos_alert');
+      Logger.error('Error sending SOS alert: ${appError.userMessage}', e);
+      // For SOS, we should rethrow so the UI can handle it
+      rethrow;
+    }
+  }
+
+  // Get SOS alerts history
+  Stream<QuerySnapshot> getSOSAlertsHistory() {
+    final user = _auth.currentUser;
+    if (user != null) {
+      return _firestore
+          .collection('sosAlerts')
+          .where('userId', isEqualTo: user.uid)
+          .orderBy('timestamp', descending: true)
+          .limit(50)
+          .snapshots();
+    }
+    return const Stream.empty();
+  }
+
+  // ============== GEOFENCING METHODS ==============
+
+  // Add a safe zone
+  Future<void> addSafeZone(SafeZone zone) async {
+    try {
+      final user = _auth.currentUser;
+      if (user != null) {
+        await _firestore
+            .collection('users')
+            .doc(user.uid)
+            .collection('safeZones')
+            .doc(zone.id)
+            .set(zone.toMap());
+        Logger.info('Safe zone added: ${zone.name}');
+      }
+    } catch (e) {
+      Logger.error('Error adding safe zone', e);
+    }
+  }
+
+  // Remove a safe zone
+  Future<void> removeSafeZone(String zoneId) async {
+    try {
+      final user = _auth.currentUser;
+      if (user != null) {
+        await _firestore
+            .collection('users')
+            .doc(user.uid)
+            .collection('safeZones')
+            .doc(zoneId)
+            .delete();
+        Logger.info('Safe zone removed: $zoneId');
+      }
+    } catch (e) {
+      Logger.error('Error removing safe zone', e);
+    }
+  }
+
+  // Get all safe zones for user
+  Future<List<SafeZone>> getUserSafeZones() async {
+    try {
+      final user = _auth.currentUser;
+      if (user != null) {
+        final snapshot = await _firestore
+            .collection('users')
+            .doc(user.uid)
+            .collection('safeZones')
+            .where('isActive', isEqualTo: true)
+            .get();
+
+        return snapshot.docs
+            .map((doc) => SafeZone.fromMap(doc.data()))
+            .toList();
+      }
+      return [];
+    } catch (e) {
+      Logger.error('Error getting safe zones', e);
+      return [];
+    }
+  }
+
+  // Stream safe zones for real-time updates
+  Stream<QuerySnapshot> getSafeZonesStream() {
+    final user = _auth.currentUser;
+    if (user != null) {
+      return _firestore
+          .collection('users')
+          .doc(user.uid)
+          .collection('safeZones')
+          .where('isActive', isEqualTo: true)
+          .snapshots();
+    }
+    return const Stream.empty();
+  }
+
+  // Update zone entry status (track if user is in zone)
+  Future<void> updateZoneEntryStatus(String zoneId, bool isInZone) async {
+    try {
+      final user = _auth.currentUser;
+      if (user != null) {
+        await _firestore
+            .collection('users')
+            .doc(user.uid)
+            .collection('safeZones')
+            .doc(zoneId)
+            .update({
+              'userInZone': isInZone,
+              'lastStatusUpdate': FieldValue.serverTimestamp(),
+            });
+      }
+    } catch (e) {
+      Logger.error('Error updating zone entry status', e);
+    }
+  }
+
+  // Check if user was previously in zone
+  Future<bool> wasUserInZone(String zoneId) async {
+    try {
+      final user = _auth.currentUser;
+      if (user != null) {
+        final doc = await _firestore
+            .collection('users')
+            .doc(user.uid)
+            .collection('safeZones')
+            .doc(zoneId)
+            .get();
+
+        return doc.data()?['userInZone'] ?? false;
+      }
+      return false;
+    } catch (e) {
+      Logger.error('Error checking zone status', e);
+      return false;
+    }
+  }
+
+  // Record geofence event
+  Future<void> recordGeofenceEvent(GeofenceEvent event) async {
+    try {
+      final user = _auth.currentUser;
+      if (user != null) {
+        await _firestore
+            .collection('users')
+            .doc(user.uid)
+            .collection('geofenceEvents')
+            .doc(event.id)
+            .set(event.toMap());
+        Logger.debug(
+          'Geofence event recorded: ${event.eventType} ${event.zoneName}',
+        );
+      }
+    } catch (e) {
+      Logger.error('Error recording geofence event', e);
+    }
+  }
+
+  // Get geofence events history
+  Stream<QuerySnapshot> getGeofenceEventsStream() {
+    final user = _auth.currentUser;
+    if (user != null) {
+      return _firestore
+          .collection('users')
+          .doc(user.uid)
+          .collection('geofenceEvents')
+          .orderBy('timestamp', descending: true)
+          .limit(100)
+          .snapshots();
+    }
+    return const Stream.empty();
+  }
+}
+
+// ============== NOTIFICATION SERVICE ==============
+class NotificationService {
+  static final NotificationService _instance = NotificationService._internal();
+
+  factory NotificationService() {
+    return _instance;
+  }
+
+  NotificationService._internal();
+
+  final _messaging = FirebaseMessaging.instance;
+
+  // Initialize notifications
+  Future<void> initializeNotifications() async {
+    try {
+      // Request permission
+      final settings = await _messaging.requestPermission(
+        alert: true,
+        announcement: true,
+        badge: true,
+        criticalAlert: false,
+        provisional: false,
+        sound: true,
+      );
+
+      if (settings.authorizationStatus == AuthorizationStatus.authorized) {
+        Logger.info('User granted notification permission');
+
+        // Handle foreground messages
+        FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+          Logger.debug('Got a message whilst in the foreground!');
+          Logger.debug('Message data: ${message.data}');
+
+          if (message.notification != null) {
+            Logger.debug(
+              'Message also contained a notification: ${message.notification}',
+            );
+            _showNotificationUI(message);
+          }
+        });
+
+        // Handle background messages
+        FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
+          Logger.debug('Message clicked!');
+          _handleMessageClick(message);
+        });
+
+        // Get FCM token for this device
+        final token = await _messaging.getToken();
+        Logger.info('FCM Token: $token');
+      }
+    } catch (e) {
+      Logger.error('Error initializing notifications', e);
+    }
+  }
+
+  // Get FCM token
+  Future<String?> getFCMToken() async {
+    try {
+      return await _messaging.getToken();
+    } catch (e) {
+      Logger.error('Error getting FCM token', e);
+      return null;
+    }
+  }
+
+  // Send notification to specific device
+  Future<void> sendNotificationToDevice(
+    String deviceToken,
+    String title,
+    String body,
+    Map<String, String> data,
+  ) async {
+    try {
+      // This would be done from your backend/cloud function
+      // For now, we'll log it
+      Logger.debug('Sending notification to device: $deviceToken');
+      Logger.debug('Title: $title, Body: $body');
+    } catch (e) {
+      Logger.error('Error sending notification', e);
+    }
+  }
+
+  // Show notification UI when app is in foreground
+  void _showNotificationUI(RemoteMessage message) {
+    Logger.debug('Showing notification UI');
+    // This will be implemented in the main app
+  }
+
+  // Handle notification click
+  void _handleMessageClick(RemoteMessage message) {
+    Logger.debug('Handling message click: ${message.messageId}');
+    // Navigate to relevant screen based on message data
+  }
+
+  // Subscribe to topic
+  Future<void> subscribeToTopic(String topic) async {
+    try {
+      await _messaging.subscribeToTopic(topic);
+      Logger.info('Subscribed to topic: $topic');
+    } catch (e) {
+      Logger.error('Error subscribing to topic', e);
+    }
+  }
+
+  // Unsubscribe from topic
+  Future<void> unsubscribeFromTopic(String topic) async {
+    try {
+      await _messaging.unsubscribeFromTopic(topic);
+      Logger.info('Unsubscribed from topic: $topic');
+    } catch (e) {
+      Logger.error('Error unsubscribing from topic', e);
+    }
+  }
+}
+
+// ============== LOCAL NOTIFICATION HANDLER ==============
+class LocalNotificationHandler {
+  static final LocalNotificationHandler _instance =
+      LocalNotificationHandler._internal();
+
+  factory LocalNotificationHandler() {
+    return _instance;
+  }
+
+  LocalNotificationHandler._internal();
+
+  final FlutterLocalNotificationsPlugin _flutterLocalNotificationsPlugin =
+      FlutterLocalNotificationsPlugin();
+
+  static const int _sosAlertNotificationId = 1;
+  static const String _sosAlertChannelId = 'sos_alerts';
+  static const String _sosAlertChannelName = 'SOS Alerts';
+
+  // Initialize local notifications
+  Future<void> initializeLocalNotifications(BuildContext? context) async {
+    try {
+      // Android initialization settings
+      const AndroidInitializationSettings androidInitializationSettings =
+          AndroidInitializationSettings('@mipmap/ic_launcher');
+
+      // iOS initialization settings
+      const DarwinInitializationSettings iosInitializationSettings =
+          DarwinInitializationSettings(
+            requestAlertPermission: true,
+            requestBadgePermission: true,
+            requestSoundPermission: true,
+          );
+
+      // Initialize with both platforms
+      final InitializationSettings initializationSettings =
+          InitializationSettings(
+            android: androidInitializationSettings,
+            iOS: iosInitializationSettings,
+          );
+
+      await _flutterLocalNotificationsPlugin.initialize(
+        initializationSettings,
+        onDidReceiveNotificationResponse: (NotificationResponse response) {
+          _handleNotificationResponse(response, context);
+        },
+      );
+
+      // Create notification channel for Android
+      await _createNotificationChannel();
+
+      Logger.info('Local notifications initialized');
+    } catch (e) {
+      Logger.error('Error initializing local notifications', e);
+    }
+  }
+
+  // Create notification channel for Android
+  Future<void> _createNotificationChannel() async {
+    try {
+      const AndroidNotificationChannel channel = AndroidNotificationChannel(
+        _sosAlertChannelId,
+        _sosAlertChannelName,
+        description: 'Notifications for SOS alerts',
+        importance: Importance.max,
+        enableLights: true,
+        enableVibration: true,
+        playSound: true,
+      );
+
+      await _flutterLocalNotificationsPlugin
+          .resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin
+          >()
+          ?.createNotificationChannel(channel);
+    } catch (e) {
+      Logger.error('Error creating notification channel', e);
+    }
+  }
+
+  // Show SOS alert notification
+  Future<void> showSOSAlertNotification(
+    String contactName,
+    int contactsNotified, {
+    String? title,
+    String? body,
+  }) async {
+    try {
+      const AndroidNotificationDetails androidPlatformChannelSpecifics =
+          AndroidNotificationDetails(
+            _sosAlertChannelId,
+            _sosAlertChannelName,
+            channelDescription: 'Notifications for SOS alerts',
+            importance: Importance.max,
+            priority: Priority.high,
+            playSound: true,
+            enableLights: true,
+            enableVibration: true,
+            color: Color(0xFFD32F2F),
+          );
+
+      final DarwinNotificationDetails iosPlatformChannelSpecifics =
+          DarwinNotificationDetails(
+            presentAlert: true,
+            presentBadge: true,
+            presentSound: true,
+            sound: 'default',
+          );
+
+      final NotificationDetails platformChannelSpecifics = NotificationDetails(
+        android: androidPlatformChannelSpecifics,
+        iOS: iosPlatformChannelSpecifics,
+      );
+
+      final String notificationTitle = title ?? 'SOS Alert Sent';
+      final String notificationBody =
+          body ??
+          'Contact added: $contactName ($contactsNotified total notified)';
+
+      await _flutterLocalNotificationsPlugin.show(
+        _sosAlertNotificationId,
+        notificationTitle,
+        notificationBody,
+        platformChannelSpecifics,
+        payload: 'sos_alert',
+      );
+
+      Logger.info('SOS alert notification shown');
+    } catch (e) {
+      Logger.error('Error showing SOS alert notification', e);
+    }
+  }
+
+  // Show generic notification
+  Future<void> showNotification(
+    String title,
+    String body, {
+    String? payload,
+    int? id,
+  }) async {
+    try {
+      const AndroidNotificationDetails androidPlatformChannelSpecifics =
+          AndroidNotificationDetails(
+            'general_notifications',
+            'General Notifications',
+            channelDescription: 'General app notifications',
+            importance: Importance.max,
+            priority: Priority.high,
+            playSound: true,
+          );
+
+      const DarwinNotificationDetails iosPlatformChannelSpecifics =
+          DarwinNotificationDetails(
+            presentAlert: true,
+            presentBadge: true,
+            presentSound: true,
+          );
+
+      final NotificationDetails platformChannelSpecifics = NotificationDetails(
+        android: androidPlatformChannelSpecifics,
+        iOS: iosPlatformChannelSpecifics,
+      );
+
+      await _flutterLocalNotificationsPlugin.show(
+        id ?? DateTime.now().millisecond,
+        title,
+        body,
+        platformChannelSpecifics,
+        payload: payload,
+      );
+
+      Logger.info('Notification shown: $title');
+    } catch (e) {
+      Logger.error('Error showing notification', e);
+    }
+  }
+
+  // Handle notification response (when user taps notification)
+  void _handleNotificationResponse(
+    NotificationResponse response,
+    BuildContext? context,
+  ) {
+    Logger.debug('Notification tapped: ${response.payload}');
+
+    if (response.payload == 'sos_alert' && context != null && context.mounted) {
+      // Navigate to history screen
+      Navigator.of(
+        context,
+      ).push(MaterialPageRoute(builder: (context) => const HistoryScreen()));
+    }
+  }
+
+  // Cancel all notifications
+  Future<void> cancelAllNotifications() async {
+    try {
+      await _flutterLocalNotificationsPlugin.cancelAll();
+      Logger.debug('All notifications cancelled');
+    } catch (e) {
+      Logger.error('Error cancelling notifications', e);
+    }
+  }
+
+  // Cancel specific notification
+  Future<void> cancelNotification(int id) async {
+    try {
+      await _flutterLocalNotificationsPlugin.cancel(id);
+      Logger.debug('Notification $id cancelled');
+    } catch (e) {
+      Logger.error('Error cancelling notification', e);
+    }
+  }
+}
+
+class SteveFinder extends StatelessWidget {
+  const SteveFinder({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Steve Finder - Live Tracking',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData.dark().copyWith(
+        scaffoldBackgroundColor: const Color.fromARGB(255, 18, 32, 47),
+      ),
+      home: const IntroScreen(),
+    );
+  }
+}
+
+class IntroScreen extends StatefulWidget {
+  const IntroScreen({super.key});
+
+  @override
+  State<IntroScreen> createState() => _IntroScreenState();
+}
+
+class _IntroScreenState extends State<IntroScreen> {
+  @override
+  void initState() {
+    super.initState();
+    // Navigate to Intro2Screen after 9 seconds
+    Future.delayed(Duration(seconds: AppConstants.introScreenDuration), () {
+      if (mounted) {
+        Navigator.of(context).pushReplacement(
+          MaterialPageRoute(builder: (context) => const Intro2Screen()),
+        );
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(body: ListView(children: const [Intro()]));
+  }
+}
+
+class Intro extends StatelessWidget {
+  const Intro({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        Container(
+          width: 402,
+          height: 874,
+          clipBehavior: Clip.antiAlias,
+          decoration: const BoxDecoration(color: Colors.white),
+          child: Stack(
+            children: [
+              Positioned(
+                left: 0,
+                top: 0,
+                child: Container(
+                  width: 402,
+                  height: 874,
+                  clipBehavior: Clip.antiAlias,
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(
+                      begin: Alignment(0.50, -0.00),
+                      end: Alignment(0.50, 1.00),
+                      colors: [Color(0xFFD32F2F), Color(0xFF430A0A)],
+                    ),
+                  ),
+                  child: Stack(
+                    children: [
+                      Positioned(
+                        left: -1,
+                        top: 161,
+                        child: Container(
+                          width: 404,
+                          height: 404,
+                          decoration: const BoxDecoration(
+                            image: DecorationImage(
+                              image: AssetImage('assets/images/sf6.png'),
+                              fit: BoxFit.contain,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 100,
+                child: Center(
+                  child: Text.rich(
+                    TextSpan(
+                      children: [
+                        const TextSpan(
+                          text: 'Know where they are. \nGet help',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 32,
+                            fontFamily: 'Jolly Lodger',
+                            fontWeight: FontWeight.w400,
+                          ),
+                        ),
+                        const TextSpan(
+                          text: ' instantly',
+                          style: TextStyle(
+                            color: Color(0xFFFF2E9E),
+                            fontSize: 32,
+                            fontFamily: 'Jolly Lodger',
+                            fontWeight: FontWeight.w400,
+                          ),
+                        ),
+                        const TextSpan(
+                          text: '.',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 32,
+                            fontFamily: 'Jolly Lodger',
+                            fontWeight: FontWeight.w400,
+                          ),
+                        ),
+                      ],
+                    ),
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class Intro2Screen extends StatefulWidget {
+  const Intro2Screen({super.key});
+
+  @override
+  State<Intro2Screen> createState() => _Intro2ScreenState();
+}
+
+class _Intro2ScreenState extends State<Intro2Screen> {
+  late PageController _pageController;
+  int _currentPage = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _pageController = PageController();
+    // Auto-advance to next intro screen every 9 seconds
+    _startAutoScroll();
+  }
+
+  void _startAutoScroll() {
+    Future.delayed(Duration(seconds: AppConstants.introAutoScrollDuration), () {
+      if (mounted && _pageController.hasClients) {
+        _currentPage = (_currentPage + 1) % 3; // Loop through 3 screens
+        _pageController.animateToPage(
+          _currentPage,
+          duration: const Duration(milliseconds: 500),
+          curve: Curves.easeInOut,
+        );
+        _startAutoScroll(); // Schedule next auto-scroll
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _pageController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: PageView(
+        controller: _pageController,
+        onPageChanged: (page) {
+          setState(() {
+            _currentPage = page;
+          });
+        },
+        children: [
+          Intro2(
+            onPressed: () {
+              Navigator.of(context).pushReplacement(
+                MaterialPageRoute(builder: (context) => const AuthScreen()),
+              );
+            },
+          ),
+          Intro3(
+            onPressed: () {
+              Navigator.of(context).pushReplacement(
+                MaterialPageRoute(builder: (context) => const AuthScreen()),
+              );
+            },
+          ),
+          Intro4(
+            onPressed: () {
+              Navigator.of(context).pushReplacement(
+                MaterialPageRoute(builder: (context) => const AuthScreen()),
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class Intro2 extends StatelessWidget {
+  final VoidCallback? onPressed;
+  const Intro2({super.key, this.onPressed});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Stack(
+        children: [
+          // Background image
+          Positioned(
+            left: -68,
+            top: 0,
+            child: Container(
+              width: 634,
+              height: 634,
+              decoration: const BoxDecoration(
+                image: DecorationImage(
+                  image: AssetImage('assets/images/intro2_loved_one.jpg'),
+                  fit: BoxFit.cover,
+                ),
+              ),
+            ),
+          ),
+          // Dark gradient overlay at bottom
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: Container(
+              height: 300,
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment(0.50, -0.00),
+                  end: Alignment(0.50, 1.00),
+                  colors: [
+                    Color(0xB24B4C3E),
+                    Color(0xFF32332A),
+                    Color(0xFF1B1B19),
+                    Colors.black,
+                  ],
+                ),
+              ),
+            ),
+          ),
+          // Content centered
+          Positioned.fill(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Expanded(flex: 2, child: Container()),
+                Expanded(
+                  flex: 3,
+                  child: SingleChildScrollView(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 30),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text.rich(
+                            TextSpan(
+                              children: [
+                                const TextSpan(
+                                  text: 'Someone you love is\non the ',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 32,
+                                    fontFamily: 'Jolly Lodger',
+                                    fontWeight: FontWeight.w400,
+                                  ),
+                                ),
+                                const TextSpan(
+                                  text: 'road',
+                                  style: TextStyle(
+                                    color: Color(0xFFD32F2F),
+                                    fontSize: 32,
+                                    fontFamily: 'Jolly Lodger',
+                                    fontWeight: FontWeight.w400,
+                                  ),
+                                ),
+                                const TextSpan(
+                                  text: ' right now.',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 32,
+                                    fontFamily: 'Jolly Lodger',
+                                    fontWeight: FontWeight.w400,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
+                          const SizedBox(height: 50),
+                          // Indicator dots
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Container(
+                                width: 31,
+                                height: 8,
+                                decoration: ShapeDecoration(
+                                  color: const Color(0xFFD32F2F),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Container(
+                                width: 8,
+                                height: 8,
+                                decoration: ShapeDecoration(
+                                  color: Colors.white,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Container(
+                                width: 8,
+                                height: 8,
+                                decoration: ShapeDecoration(
+                                  color: Colors.white,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 40),
+                          // Get Started button
+                          GestureDetector(
+                            onTap: onPressed,
+                            child: Container(
+                              width: double.infinity,
+                              height: 60,
+                              decoration: ShapeDecoration(
+                                color: const Color(0xFF434040),
+                                shape: RoundedRectangleBorder(
+                                  side: const BorderSide(
+                                    width: 1,
+                                    color: Colors.white,
+                                  ),
+                                  borderRadius: BorderRadius.circular(35),
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  const Text(
+                                    'Get Started',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 18,
+                                      fontFamily: 'Inter',
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 15),
+                                  const Icon(
+                                    Icons.arrow_forward,
+                                    color: Colors.white,
+                                    size: 18,
+                                  ),
+                                  const SizedBox(width: 5),
+                                  const Icon(
+                                    Icons.arrow_forward,
+                                    color: Colors.white,
+                                    size: 18,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 30),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class Intro3 extends StatelessWidget {
+  final VoidCallback? onPressed;
+  const Intro3({super.key, this.onPressed});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Stack(
+        children: [
+          // Background image
+          Positioned(
+            left: 0,
+            top: 0,
+            child: Container(
+              width: 402,
+              height: 634,
+              decoration: const BoxDecoration(
+                image: DecorationImage(
+                  image: AssetImage('assets/images/intro3_tracking.jpg'),
+                  fit: BoxFit.cover,
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            left: 0,
+            top: 579,
+            child: Container(
+              width: 402,
+              height: 295,
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment(0.50, -0.00),
+                  end: Alignment(0.50, 1.00),
+                  colors: [
+                    Color(0x660E0E13),
+                    Color(0xFF0B0A0F),
+                    Color(0xFF1B1B19),
+                    Colors.black,
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            left: 33,
+            top: 0,
+            child: SizedBox(
+              width: 336,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.start,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  const SizedBox(height: 333),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.only(top: 0),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        SizedBox(
+                          width: 336,
+                          child: Text.rich(
+                            TextSpan(
+                              children: [
+                                const TextSpan(
+                                  text: 'Seconds matter. \n',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 32,
+                                    fontFamily: 'Jolly Lodger',
+                                    fontWeight: FontWeight.w400,
+                                  ),
+                                ),
+                                const TextSpan(
+                                  text: 'Location',
+                                  style: TextStyle(
+                                    color: Color(0xFFD32F2F),
+                                    fontSize: 32,
+                                    fontFamily: 'Jolly Lodger',
+                                    fontWeight: FontWeight.w400,
+                                  ),
+                                ),
+                                const TextSpan(
+                                  text: ' saves',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 32,
+                                    fontFamily: 'Jolly Lodger',
+                                    fontWeight: FontWeight.w400,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
+                        const SizedBox(height: 41),
+                        SizedBox(
+                          width: double.infinity,
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            mainAxisAlignment: MainAxisAlignment.start,
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              Container(
+                                width: 31,
+                                height: 8,
+                                decoration: ShapeDecoration(
+                                  color: const Color(0xFFD32F2F),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 30),
+                              Container(
+                                width: 8,
+                                height: 8,
+                                decoration: ShapeDecoration(
+                                  color: Colors.white,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 30),
+                              Container(
+                                width: 8,
+                                height: 8,
+                                decoration: ShapeDecoration(
+                                  color: Colors.white,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 30),
+                              GestureDetector(
+                                onTap: onPressed,
+                                child: Container(
+                                  width: double.infinity,
+                                  height: 78,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 20,
+                                    vertical: 14,
+                                  ),
+                                  decoration: ShapeDecoration(
+                                    color: const Color(0xFF434040),
+                                    shape: RoundedRectangleBorder(
+                                      side: const BorderSide(
+                                        width: 1,
+                                        color: Colors.white,
+                                      ),
+                                      borderRadius: BorderRadius.circular(35),
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.center,
+                                    children: [
+                                      const Text(
+                                        'Get Started',
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 20,
+                                          fontFamily: 'Inter',
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 15),
+                                      const Icon(
+                                        Icons.arrow_forward,
+                                        color: Colors.white,
+                                        size: 20,
+                                      ),
+                                      const SizedBox(width: 5),
+                                      const Icon(
+                                        Icons.arrow_forward,
+                                        color: Colors.white,
+                                        size: 20,
+                                      ),
+                                      const SizedBox(width: 5),
+                                      const Icon(
+                                        Icons.arrow_forward,
+                                        color: Colors.white,
+                                        size: 20,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ============== AUTH SCREEN =============
+class AuthScreen extends StatefulWidget {
+  const AuthScreen({super.key});
+
+  @override
+  State<AuthScreen> createState() => _AuthScreenState();
+}
+
+class _AuthScreenState extends State<AuthScreen>
+    with SingleTickerProviderStateMixin {
+  late TabController _tabController;
+  final _emailController = TextEditingController();
+  final _passwordController = TextEditingController();
+  final _confirmPasswordController = TextEditingController();
+  final _fullNameController = TextEditingController();
+  final _firebaseService = FirebaseService();
+  String? _emailError;
+  String? _passwordError;
+  String? _confirmPasswordError;
+  String? _fullNameError;
+  bool _isLoading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _tabController = TabController(length: 2, vsync: this);
+  }
+
+  @override
+  void dispose() {
+    _tabController.dispose();
+    _emailController.dispose();
+    _passwordController.dispose();
+    _confirmPasswordController.dispose();
+    _fullNameController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.white,
+      body: SafeArea(
+        child: Column(
+          children: [
+            // Back button
+            Align(
+              alignment: Alignment.topLeft,
+              child: Padding(
+                padding: const EdgeInsets.all(16.0),
+                child: GestureDetector(
+                  onTap: () => Navigator.pop(context),
+                  child: Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      border: Border.all(color: Colors.black),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: const Icon(Icons.arrow_back, size: 20),
+                  ),
+                ),
+              ),
+            ),
+            // Tab bar for Login/Signup
+            TabBar(
+              controller: _tabController,
+              labelColor: Colors.black,
+              unselectedLabelColor: Colors.grey,
+              indicatorColor: const Color(0xFFD32F2F),
+              indicatorWeight: 3,
+              tabs: const [
+                Tab(text: 'Login'),
+                Tab(text: 'Sign Up'),
+              ],
+            ),
+            Expanded(
+              child: TabBarView(
+                controller: _tabController,
+                children: [
+                  // Login Tab
+                  _buildLoginTab(),
+                  // Signup Tab
+                  _buildSignupTab(),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLoginTab() {
+    return Padding(
+      padding: const EdgeInsets.all(20.0),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          TextField(
+            controller: _emailController,
+            decoration: InputDecoration(
+              hintText: 'Email Address',
+              hintStyle: TextStyle(color: Colors.grey[600]),
+              filled: true,
+              fillColor: Colors.grey[200],
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(15),
+                borderSide: BorderSide.none,
+              ),
+              errorText: _emailError,
+            ),
+          ),
+          if (_emailError != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _emailError!,
+              style: const TextStyle(color: Colors.red, fontSize: 12),
+            ),
+          ],
+          const SizedBox(height: 20),
+          TextField(
+            controller: _passwordController,
+            obscureText: true,
+            decoration: InputDecoration(
+              hintText: 'Password',
+              hintStyle: TextStyle(color: Colors.grey[600]),
+              filled: true,
+              fillColor: Colors.grey[200],
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(15),
+                borderSide: BorderSide.none,
+              ),
+              errorText: _passwordError,
+            ),
+          ),
+          if (_passwordError != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _passwordError!,
+              style: const TextStyle(color: Colors.red, fontSize: 12),
+            ),
+          ],
+          const SizedBox(height: 30),
+          GestureDetector(
+            onTap: _isLoading
+                ? null
+                : () async {
+                    // Validate fields
+                    setState(() {
+                      _emailError = Validators.validateEmail(
+                        _emailController.text,
+                      );
+                      _passwordError = Validators.validatePassword(
+                        _passwordController.text,
+                      );
+                    });
+
+                    if (_emailError == null && _passwordError == null) {
+                      setState(() => _isLoading = true);
+
+                      try {
+                        // Attempt Firebase login
+                        await _firebaseService.loginWithEmail(
+                          _emailController.text.trim(),
+                          _passwordController.text,
+                        );
+
+                        // Success - navigate to home
+                        if (context.mounted) {
+                          Logger.info('Login successful');
+                          Navigator.of(context).pushReplacement(
+                            MaterialPageRoute(
+                              builder: (context) => const OnboardingScreen(),
+                            ),
+                          );
+                        }
+                      } catch (e) {
+                        // Handle error with user-friendly message
+                        if (mounted) {
+                          final appError = ErrorHandler.categorizeError(
+                            e,
+                            context: 'login',
+                          );
+                          setState(() => _passwordError = appError.userMessage);
+                          Logger.error(
+                            'Login failed: ${appError.userMessage}',
+                            e,
+                          );
+                        }
+                      } finally {
+                        if (mounted) {
+                          setState(() => _isLoading = false);
+                        }
+                      }
+                    } else {
+                      Logger.warning('Login validation failed');
+                    }
+                  },
+            child: Container(
+              width: double.infinity,
+              height: 60,
+              decoration: BoxDecoration(
+                color: _isLoading ? Colors.grey : const Color(0xFFD32F2F),
+                borderRadius: BorderRadius.circular(15),
+              ),
+              child: Center(
+                child: _isLoading
+                    ? const SizedBox(
+                        width: 24,
+                        height: 24,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          valueColor: AlwaysStoppedAnimation<Color>(
+                            Colors.white,
+                          ),
+                        ),
+                      )
+                    : const Text(
+                        'Login',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 18,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSignupTab() {
+    return Padding(
+      padding: const EdgeInsets.all(20.0),
+      child: SingleChildScrollView(
+        child: Column(
+          children: [
+            TextField(
+              controller: _fullNameController,
+              decoration: InputDecoration(
+                hintText: 'Full Name',
+                hintStyle: TextStyle(color: Colors.grey[600]),
+                filled: true,
+                fillColor: Colors.grey[200],
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(15),
+                  borderSide: BorderSide.none,
+                ),
+                errorText: _fullNameError,
+              ),
+            ),
+            if (_fullNameError != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _fullNameError!,
+                style: const TextStyle(color: Colors.red, fontSize: 12),
+              ),
+            ],
+            const SizedBox(height: 20),
+            TextField(
+              controller: _emailController,
+              decoration: InputDecoration(
+                hintText: 'Email Address',
+                hintStyle: TextStyle(color: Colors.grey[600]),
+                filled: true,
+                fillColor: Colors.grey[200],
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(15),
+                  borderSide: BorderSide.none,
+                ),
+                errorText: _emailError,
+              ),
+            ),
+            if (_emailError != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _emailError!,
+                style: const TextStyle(color: Colors.red, fontSize: 12),
+              ),
+            ],
+            const SizedBox(height: 20),
+            TextField(
+              controller: _passwordController,
+              obscureText: true,
+              decoration: InputDecoration(
+                hintText: 'Password',
+                hintStyle: TextStyle(color: Colors.grey[600]),
+                filled: true,
+                fillColor: Colors.grey[200],
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(15),
+                  borderSide: BorderSide.none,
+                ),
+                errorText: _passwordError,
+              ),
+            ),
+            if (_passwordError != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _passwordError!,
+                style: const TextStyle(color: Colors.red, fontSize: 12),
+              ),
+            ],
+            const SizedBox(height: 20),
+            TextField(
+              controller: _confirmPasswordController,
+              obscureText: true,
+              decoration: InputDecoration(
+                hintText: 'Confirm Password',
+                hintStyle: TextStyle(color: Colors.grey[600]),
+                filled: true,
+                fillColor: Colors.grey[200],
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(15),
+                  borderSide: BorderSide.none,
+                ),
+                errorText: _confirmPasswordError,
+              ),
+            ),
+            if (_confirmPasswordError != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _confirmPasswordError!,
+                style: const TextStyle(color: Colors.red, fontSize: 12),
+              ),
+            ],
+            const SizedBox(height: 30),
+            GestureDetector(
+              onTap: _isLoading
+                  ? null
+                  : () async {
+                      // Validate all fields
+                      setState(() {
+                        _fullNameError = Validators.validateFullName(
+                          _fullNameController.text,
+                        );
+                        _emailError = Validators.validateEmail(
+                          _emailController.text,
+                        );
+                        _passwordError = Validators.validatePassword(
+                          _passwordController.text,
+                        );
+                        _confirmPasswordError =
+                            Validators.validatePasswordMatch(
+                              _passwordController.text,
+                              _confirmPasswordController.text,
+                            );
+                      });
+
+                      // If all validations pass, proceed
+                      if (_fullNameError == null &&
+                          _emailError == null &&
+                          _passwordError == null &&
+                          _confirmPasswordError == null) {
+                        setState(() => _isLoading = true);
+
+                        try {
+                          // Attempt Firebase signup
+                          await _firebaseService.signUpWithEmail(
+                            _emailController.text.trim(),
+                            _passwordController.text,
+                            _fullNameController.text.trim(),
+                          );
+
+                          // Success - navigate to home
+                          if (context.mounted) {
+                            Logger.info('Signup successful');
+                            Navigator.of(context).pushReplacement(
+                              MaterialPageRoute(
+                                builder: (context) => const OnboardingScreen(),
+                              ),
+                            );
+                          }
+                        } catch (e) {
+                          // Handle error with user-friendly message
+                          if (mounted) {
+                            final appError = ErrorHandler.categorizeError(
+                              e,
+                              context: 'signup',
+                            );
+                            // Show error in email field for consistency
+                            setState(() => _emailError = appError.userMessage);
+                            Logger.error(
+                              'Signup failed: ${appError.userMessage}',
+                              e,
+                            );
+                          }
+                        } finally {
+                          if (mounted) {
+                            setState(() => _isLoading = false);
+                          }
+                        }
+                      } else {
+                        Logger.warning('Signup validation failed');
+                      }
+                    },
+              child: Container(
+                width: double.infinity,
+                height: 60,
+                decoration: BoxDecoration(
+                  color: _isLoading ? Colors.grey : const Color(0xFFD32F2F),
+                  borderRadius: BorderRadius.circular(15),
+                ),
+                child: Center(
+                  child: _isLoading
+                      ? const SizedBox(
+                          width: 24,
+                          height: 24,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            valueColor: AlwaysStoppedAnimation<Color>(
+                              Colors.white,
+                            ),
+                          ),
+                        )
+                      : const Text(
+                          'Sign Up',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 18,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ============== ONBOARDING SCREEN ==============
+class OnboardingScreen extends StatefulWidget {
+  const OnboardingScreen({super.key});
+
+  @override
+  State<OnboardingScreen> createState() => _OnboardingScreenState();
+}
+
+class _OnboardingScreenState extends State<OnboardingScreen> {
+  final _emailController = TextEditingController();
+  final _fullNameController = TextEditingController();
+  final _phoneController = TextEditingController();
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color(0xFFFFFBFB),
+      body: SafeArea(
+        child: SingleChildScrollView(
+          child: Padding(
+            padding: const EdgeInsets.all(20.0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // Back button
+                GestureDetector(
+                  onTap: () => Navigator.pop(context),
+                  child: Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      border: Border.all(color: Colors.black),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: const Icon(Icons.arrow_back, size: 20),
+                  ),
+                ),
+                const SizedBox(height: 20),
+                // Progress bar
+                Container(
+                  height: 3,
+                  decoration: BoxDecoration(
+                    color: Colors.grey[400],
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 30,
+                        height: 3,
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFD32F2F),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 40),
+                // Title
+                const Text(
+                  'Name And Identity',
+                  style: TextStyle(
+                    color: Colors.black,
+                    fontSize: 20,
+                    fontWeight: FontWeight.bold,
+                    fontFamily: 'Inter',
+                  ),
+                ),
+                const Text(
+                  'What should we call you?',
+                  style: TextStyle(
+                    color: Colors.black,
+                    fontSize: 10,
+                    fontStyle: FontStyle.italic,
+                    fontFamily: 'Inter',
+                  ),
+                ),
+                const SizedBox(height: 40),
+                // Email input
+                _buildTextField('Email Address', _emailController),
+                const SizedBox(height: 20),
+                // Full name input
+                _buildTextField('Full Name', _fullNameController),
+                const SizedBox(height: 20),
+                // Phone input
+                _buildTextField('Phone Number', _phoneController),
+                const SizedBox(height: 50),
+                GestureDetector(
+                  onTap: () {
+                    if (_emailController.text.isNotEmpty &&
+                        _fullNameController.text.isNotEmpty &&
+                        _phoneController.text.isNotEmpty) {
+                      // Navigate to home screen
+                      Navigator.of(context).pushReplacement(
+                        MaterialPageRoute(
+                          builder: (context) => const HomeScreen(),
+                        ),
+                      );
+                    }
+                  },
+                  child: Container(
+                    width: double.infinity,
+                    height: 75,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFD32F2F),
+                      borderRadius: BorderRadius.circular(15),
+                    ),
+                    child: const Center(
+                      child: Text(
+                        'Continue',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 24,
+                          fontWeight: FontWeight.bold,
+                          fontFamily: 'Inter',
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTextField(String placeholder, TextEditingController controller) {
+    return TextField(
+      controller: controller,
+      decoration: InputDecoration(
+        hintText: placeholder,
+        hintStyle: const TextStyle(
+          color: Colors.black54,
+          fontSize: 10,
+          fontStyle: FontStyle.italic,
+        ),
+        filled: true,
+        fillColor: const Color(0xFFD9D9D9),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(15),
+          borderSide: BorderSide.none,
+        ),
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 20,
+          vertical: 15,
+        ),
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _emailController.dispose();
+    _fullNameController.dispose();
+    _phoneController.dispose();
+    super.dispose();
+  }
+}
+
+class Intro4 extends StatelessWidget {
+  final VoidCallback? onPressed;
+  const Intro4({super.key, this.onPressed});
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        Container(
+          width: 402,
+          height: 874,
+          clipBehavior: Clip.antiAlias,
+          decoration: const BoxDecoration(color: Colors.white),
+          child: Stack(
+            children: [
+              Positioned(
+                left: 0,
+                top: 0,
+                child: Container(
+                  width: 402,
+                  height: 874,
+                  clipBehavior: Clip.antiAlias,
+                  decoration: const BoxDecoration(),
+                ),
+              ),
+              Positioned(
+                left: 0,
+                top: 0,
+                child: Container(
+                  width: 634,
+                  height: 634,
+                  decoration: const BoxDecoration(
+                    image: DecorationImage(
+                      image: AssetImage('assets/images/intro4_safety.jpg'),
+                      fit: BoxFit.cover,
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 0,
+                top: 579,
+                child: Container(
+                  width: 402,
+                  height: 295,
+                  decoration: const BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment(0.50, -0.00),
+                      end: Alignment(0.50, 1.00),
+                      colors: [
+                        Color(0x660E0E13),
+                        Color(0xFF0B0A0F),
+                        Color(0xFF1B1B19),
+                        Colors.black,
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 33,
+                top: 0,
+                child: SizedBox(
+                  width: 336,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.start,
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      const SizedBox(height: 536),
+                      SizedBox(
+                        width: double.infinity,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          mainAxisAlignment: MainAxisAlignment.start,
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            SizedBox(
+                              width: 336,
+                              child: Text.rich(
+                                TextSpan(
+                                  children: [
+                                    const TextSpan(
+                                      text: 'You don\'t have to \nface ',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 32,
+                                        fontFamily: 'Jolly Lodger',
+                                        fontWeight: FontWeight.w400,
+                                      ),
+                                    ),
+                                    const TextSpan(
+                                      text: 'fear',
+                                      style: TextStyle(
+                                        color: Color(0xFFD32F2F),
+                                        fontSize: 32,
+                                        fontFamily: 'Jolly Lodger',
+                                        fontWeight: FontWeight.w400,
+                                      ),
+                                    ),
+                                    const TextSpan(
+                                      text: ' alone.',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 32,
+                                        fontFamily: 'Jolly Lodger',
+                                        fontWeight: FontWeight.w400,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                textAlign: TextAlign.center,
+                              ),
+                            ),
+                            const SizedBox(height: 54),
+                            SizedBox(
+                              width: double.infinity,
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                mainAxisAlignment: MainAxisAlignment.start,
+                                crossAxisAlignment: CrossAxisAlignment.center,
+                                children: [
+                                  Container(
+                                    width: 31,
+                                    height: 8,
+                                    decoration: ShapeDecoration(
+                                      color: const Color(0xFFD32F2F),
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 31),
+                                  Container(
+                                    width: 8,
+                                    height: 8,
+                                    decoration: ShapeDecoration(
+                                      color: Colors.white,
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 31),
+                                  Container(
+                                    width: 8,
+                                    height: 8,
+                                    decoration: ShapeDecoration(
+                                      color: Colors.white,
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 31),
+                                  GestureDetector(
+                                    onTap: onPressed,
+                                    child: Container(
+                                      width: double.infinity,
+                                      height: 78,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 20,
+                                        vertical: 14,
+                                      ),
+                                      decoration: ShapeDecoration(
+                                        color: const Color(0xFF434040),
+                                        shape: RoundedRectangleBorder(
+                                          side: const BorderSide(
+                                            width: 1,
+                                            color: Colors.white,
+                                          ),
+                                          borderRadius: BorderRadius.circular(
+                                            35,
+                                          ),
+                                        ),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.center,
+                                        children: [
+                                          const Text(
+                                            'Get Started',
+                                            textAlign: TextAlign.center,
+                                            style: TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 20,
+                                              fontFamily: 'Inter',
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 15),
+                                          const Icon(
+                                            Icons.arrow_forward,
+                                            color: Colors.white,
+                                            size: 20,
+                                          ),
+                                          const SizedBox(width: 5),
+                                          const Icon(
+                                            Icons.arrow_forward,
+                                            color: Colors.white,
+                                            size: 20,
+                                          ),
+                                          const SizedBox(width: 5),
+                                          const Icon(
+                                            Icons.arrow_forward,
+                                            color: Colors.white,
+                                            size: 20,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+// ============== HOME/DASHBOARD SCREEN ==============
+class EmergencyContactsScreen extends StatefulWidget {
+  const EmergencyContactsScreen({super.key});
+
+  @override
+  State<EmergencyContactsScreen> createState() =>
+      _EmergencyContactsScreenState();
+}
+
+class _EmergencyContactsScreenState extends State<EmergencyContactsScreen> {
+  final _firebaseService = FirebaseService();
+  final _nameController = TextEditingController();
+  final _phoneController = TextEditingController();
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color.fromARGB(255, 18, 32, 47),
+      appBar: AppBar(
+        backgroundColor: const Color.fromARGB(255, 18, 32, 47),
+        elevation: 0,
+        title: const Text(
+          'Emergency Contacts',
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: 20,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        leading: GestureDetector(
+          onTap: () => Navigator.pop(context),
+          child: Container(
+            margin: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              border: Border.all(color: Colors.white54),
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: const Icon(Icons.arrow_back, color: Colors.white54),
+          ),
+        ),
+      ),
+      body: Column(
+        children: [
+          // Add contact form
+          Padding(
+            padding: const EdgeInsets.all(16.0),
+            child: Column(
+              children: [
+                TextField(
+                  controller: _nameController,
+                  decoration: InputDecoration(
+                    hintText: 'Contact Name',
+                    hintStyle: TextStyle(color: Colors.grey[600]),
+                    filled: true,
+                    fillColor: Colors.grey[200],
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _phoneController,
+                  decoration: InputDecoration(
+                    hintText: 'Phone Number',
+                    hintStyle: TextStyle(color: Colors.grey[600]),
+                    filled: true,
+                    fillColor: Colors.grey[200],
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                GestureDetector(
+                  onTap: () async {
+                    if (_nameController.text.isNotEmpty &&
+                        _phoneController.text.isNotEmpty) {
+                      await _firebaseService.addEmergencyContact(
+                        _nameController.text,
+                        _phoneController.text,
+                      );
+                      _nameController.clear();
+                      _phoneController.clear();
+                      if (mounted) {
+                        DialogUtil.showSnackbar(
+                          context,
+                          'Emergency contact added!',
+                          isError: false,
+                        );
+                      }
+                    }
+                  },
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFD32F2F),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: const Center(
+                      child: Text(
+                        'Add Contact',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const Divider(color: Colors.white12),
+          // Contacts list
+          Expanded(
+            child: StreamBuilder<QuerySnapshot>(
+              stream: _firebaseService.getEmergencyContacts(),
+              builder: (context, snapshot) {
+                if (snapshot.connectionState == ConnectionState.waiting) {
+                  return const Center(
+                    child: CircularProgressIndicator(color: Color(0xFFFF2E9E)),
+                  );
+                }
+
+                if (snapshot.hasError) {
+                  return Center(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Icon(
+                          Icons.error_outline,
+                          color: Colors.red,
+                          size: 64,
+                        ),
+                        const SizedBox(height: 16),
+                        Text(
+                          'Error loading contacts: ${snapshot.error}',
+                          style: const TextStyle(
+                            color: Colors.white60,
+                            fontSize: 14,
+                          ),
+                          textAlign: TextAlign.center,
+                        ),
+                      ],
+                    ),
+                  );
+                }
+
+                if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
+                  return Center(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(Icons.person_add, color: Colors.white30, size: 64),
+                        const SizedBox(height: 16),
+                        const Text(
+                          'No emergency contacts added',
+                          style: TextStyle(color: Colors.white60, fontSize: 16),
+                        ),
+                      ],
+                    ),
+                  );
+                }
+
+                return ListView.builder(
+                  padding: const EdgeInsets.all(16),
+                  itemCount: snapshot.data!.docs.length,
+                  itemBuilder: (context, index) {
+                    final contact = snapshot.data!.docs[index];
+                    final contactName = contact['name'];
+                    final contactPhone = contact['phone'];
+                    final contactId = contact.id;
+
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 12),
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: const Color.fromARGB(255, 25, 45, 65),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: Colors.white12),
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 50,
+                            height: 50,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              gradient: const LinearGradient(
+                                colors: [Color(0xFFFF2E9E), Color(0xFFD32F2F)],
+                              ),
+                            ),
+                            child: Center(
+                              child: Text(
+                                contactName[0].toUpperCase(),
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 16),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  contactName,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  contactPhone,
+                                  style: const TextStyle(
+                                    color: Colors.white70,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          GestureDetector(
+                            onTap: () async {
+                              await _firebaseService.removeEmergencyContact(
+                                contactId,
+                              );
+                              if (mounted) {
+                                DialogUtil.showSnackbar(
+                                  context,
+                                  'Emergency contact removed!',
+                                  isError: false,
+                                );
+                              }
+                              if (mounted) {
+                                setState(() {});
+                              }
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: const Color(
+                                  0xFFD32F2F,
+                                ).withValues(alpha: 0.2),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: const Icon(
+                                Icons.delete,
+                                color: Color(0xFFD32F2F),
+                                size: 20,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _phoneController.dispose();
+    super.dispose();
+  }
+}
+
+// ============== HISTORY SCREEN ==============
+class HistoryScreen extends StatefulWidget {
+  const HistoryScreen({super.key});
+
+  @override
+  State<HistoryScreen> createState() => _HistoryScreenState();
+}
+
+class _HistoryScreenState extends State<HistoryScreen> {
+  final _firebaseService = FirebaseService();
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color.fromARGB(255, 18, 32, 47),
+      appBar: AppBar(
+        backgroundColor: const Color.fromARGB(255, 18, 32, 47),
+        elevation: 0,
+        title: const Text(
+          'History',
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: 20,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        leading: GestureDetector(
+          onTap: () => Navigator.pop(context),
+          child: Container(
+            margin: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              border: Border.all(color: Colors.white54),
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: const Icon(Icons.arrow_back, color: Colors.white54),
+          ),
+        ),
+      ),
+      body: StreamBuilder<QuerySnapshot>(
+        stream: _firebaseService.getSOSAlertsHistory(),
+        builder: (context, snapshot) {
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return const Center(
+              child: CircularProgressIndicator(color: Color(0xFFFF2E9E)),
+            );
+          }
+
+          if (snapshot.hasError) {
+            return Center(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  const Icon(Icons.error_outline, color: Colors.red, size: 64),
+                  const SizedBox(height: 16),
+                  Text(
+                    'Error loading history: ${snapshot.error}',
+                    style: const TextStyle(color: Colors.white60, fontSize: 14),
+                    textAlign: TextAlign.center,
+                  ),
+                ],
+              ),
+            );
+          }
+
+          if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
+            return Center(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(Icons.history, color: Colors.white30, size: 64),
+                  const SizedBox(height: 16),
+                  const Text(
+                    'No SOS history yet',
+                    style: TextStyle(color: Colors.white60, fontSize: 16),
+                  ),
+                ],
+              ),
+            );
+          }
+
+          return ListView.builder(
+            padding: const EdgeInsets.all(16),
+            itemCount: snapshot.data!.docs.length,
+            itemBuilder: (context, index) {
+              final alert = snapshot.data!.docs[index];
+              final timestamp = alert['timestamp'] != null
+                  ? DateTime.parse(alert['timestamp'])
+                  : DateTime.now();
+
+              return Container(
+                margin: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: const Color.fromARGB(255, 25, 45, 65),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: Colors.white12),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: const Color(
+                              0xFFD32F2F,
+                            ).withValues(alpha: 0.2),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: const Icon(
+                            Icons.emergency,
+                            color: Color(0xFFD32F2F),
+                            size: 20,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                'SOS Alert Sent',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                _formatDateTime(timestamp),
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                'Contacts Notified',
+                                style: TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 11,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                '${alert['contactsNotified']} contacts',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                'Location',
+                                style: TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 11,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                '${alert['latitude'].toStringAsFixed(2)}, ${alert['longitude'].toStringAsFixed(2)}',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+
+  String _formatDateTime(DateTime dateTime) {
+    final now = DateTime.now();
+    final difference = now.difference(dateTime);
+
+    if (difference.inMinutes < 1) {
+      return 'Just now';
+    } else if (difference.inHours < 1) {
+      return '${difference.inMinutes}m ago';
+    } else if (difference.inDays < 1) {
+      return '${difference.inHours}h ago';
+    } else {
+      return '${dateTime.day}/${dateTime.month}/${dateTime.year} ${dateTime.hour}:${dateTime.minute}';
+    }
+  }
+}
+
+// ============== PROFILE SCREEN ==============
+class ProfileScreen extends StatefulWidget {
+  const ProfileScreen({super.key});
+
+  @override
+  State<ProfileScreen> createState() => _ProfileScreenState();
+}
+
+class _ProfileScreenState extends State<ProfileScreen> {
+  final _firebaseService = FirebaseService();
+  final _fullNameController = TextEditingController();
+  final _phoneController = TextEditingController();
+  bool _isEditing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadUserData();
+  }
+
+  Future<void> _loadUserData() async {
+    try {
+      final user = _firebaseService.getCurrentUser();
+      if (user != null) {
+        _fullNameController.text = user.displayName ?? '';
+      }
+    } catch (e) {
+      Logger.error('Error loading user data', e);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final user = _firebaseService.getCurrentUser();
+
+    return Scaffold(
+      backgroundColor: const Color.fromARGB(255, 18, 32, 47),
+      appBar: AppBar(
+        backgroundColor: const Color.fromARGB(255, 18, 32, 47),
+        elevation: 0,
+        title: const Text(
+          'Profile',
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: 20,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        leading: GestureDetector(
+          onTap: () => Navigator.pop(context),
+          child: Container(
+            margin: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              border: Border.all(color: Colors.white54),
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: const Icon(Icons.arrow_back, color: Colors.white54),
+          ),
+        ),
+        actions: [
+          Padding(
+            padding: const EdgeInsets.all(16.0),
+            child: GestureDetector(
+              onTap: () {
+                setState(() => _isEditing = !_isEditing);
+              },
+              child: Icon(
+                _isEditing ? Icons.done : Icons.edit,
+                color: const Color(0xFFFF2E9E),
+              ),
+            ),
+          ),
+        ],
+      ),
+      body: user != null
+          ? SingleChildScrollView(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // Profile Avatar
+                  Center(
+                    child: Container(
+                      width: 100,
+                      height: 100,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: const LinearGradient(
+                          colors: [Color(0xFFFF2E9E), Color(0xFFD32F2F)],
+                        ),
+                      ),
+                      child: Center(
+                        child: Text(
+                          (user.displayName?.isNotEmpty ?? false)
+                              ? user.displayName![0].toUpperCase()
+                              : user.email![0].toUpperCase(),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 48,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 30),
+                  // Email (read-only)
+                  _buildProfileField('Email', user.email ?? '', readOnly: true),
+                  const SizedBox(height: 20),
+                  // Full Name (editable)
+                  _buildProfileField(
+                    'Full Name',
+                    user.displayName ?? '',
+                    readOnly: !_isEditing,
+                    controller: _fullNameController,
+                  ),
+                  const SizedBox(height: 20),
+                  // Phone (editable)
+                  _buildProfileField(
+                    'Phone Number',
+                    '',
+                    readOnly: !_isEditing,
+                    controller: _phoneController,
+                  ),
+                  const SizedBox(height: 30),
+                  if (_isEditing) ...[
+                    GestureDetector(
+                      onTap: () {
+                        // Save changes
+                        setState(() => _isEditing = false);
+                        DialogUtil.showSnackbar(
+                          context,
+                          'Profile updated successfully!',
+                          isError: false,
+                        );
+                      },
+                      child: Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFD32F2F),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: const Center(
+                          child: Text(
+                            'Save Changes',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                  ],
+                  // Logout button
+                  GestureDetector(
+                    onTap: () async {
+                      await _firebaseService.logout();
+                      if (!mounted) {
+                        return;
+                      }
+                      Navigator.of(context).pushReplacementNamed('/');
+                    },
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      decoration: BoxDecoration(
+                        color: Colors.red.withValues(alpha: 0.2),
+                        border: Border.all(color: Colors.red),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: const Center(
+                        child: Text(
+                          'Logout',
+                          style: TextStyle(
+                            color: Colors.red,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          : const Center(
+              child: Text(
+                'No user logged in',
+                style: TextStyle(color: Colors.white),
+              ),
+            ),
+    );
+  }
+
+  Widget _buildProfileField(
+    String label,
+    String initialValue, {
+    bool readOnly = false,
+    TextEditingController? controller,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: const TextStyle(color: Colors.white70, fontSize: 12),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: controller,
+          readOnly: readOnly,
+          decoration: InputDecoration(
+            hintText: initialValue.isNotEmpty ? initialValue : 'Not set',
+            hintStyle: TextStyle(
+              color: readOnly ? Colors.white60 : Colors.grey[600],
+            ),
+            filled: true,
+            fillColor: readOnly ? Colors.white10 : Colors.grey[200],
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide: readOnly
+                  ? BorderSide.none
+                  : const BorderSide(color: Color(0xFFD32F2F)),
+            ),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 12,
+            ),
+          ),
+          style: TextStyle(color: readOnly ? Colors.white70 : Colors.black),
+        ),
+      ],
+    );
+  }
+
+  @override
+  void dispose() {
+    _fullNameController.dispose();
+    _phoneController.dispose();
+    super.dispose();
+  }
+}
+
+// ============== SETTINGS SCREEN ==============
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({super.key});
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  bool _notificationsEnabled = true;
+  bool _locationSharingEnabled = true;
+  bool _darkModeEnabled = true;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color.fromARGB(255, 18, 32, 47),
+      appBar: AppBar(
+        backgroundColor: const Color.fromARGB(255, 18, 32, 47),
+        elevation: 0,
+        title: const Text(
+          'Settings',
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: 20,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        leading: GestureDetector(
+          onTap: () => Navigator.pop(context),
+          child: Container(
+            margin: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              border: Border.all(color: Colors.white54),
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: const Icon(Icons.arrow_back, color: Colors.white54),
+          ),
+        ),
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          // Notifications Section
+          _buildSettingSection('Notifications'),
+          _buildToggleSetting(
+            'Push Notifications',
+            'Receive emergency alerts',
+            _notificationsEnabled,
+            (value) {
+              setState(() => _notificationsEnabled = value);
+            },
+          ),
+          _buildToggleSetting(
+            'Sound Alerts',
+            'Play sound on alerts',
+            _notificationsEnabled,
+            (value) {
+              setState(() => _notificationsEnabled = value);
+            },
+          ),
+          const SizedBox(height: 20),
+          // Privacy Section
+          _buildSettingSection('Privacy'),
+          _buildToggleSetting(
+            'Location Sharing',
+            'Allow contacts to see your location',
+            _locationSharingEnabled,
+            (value) {
+              setState(() => _locationSharingEnabled = value);
+            },
+          ),
+          _buildToggleSetting(
+            'Background Location',
+            'Share location while app is closed',
+            _locationSharingEnabled,
+            (value) {
+              setState(() => _locationSharingEnabled = value);
+            },
+          ),
+          _buildSimpleSetting(
+            'Safe Zones',
+            'Manage home, work & custom zones',
+            onTap: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (context) => const GeofencingScreen(),
+                ),
+              );
+            },
+          ),
+          const SizedBox(height: 20),
+          // Display Section
+          _buildSettingSection('Display'),
+          _buildToggleSetting('Dark Mode', 'Use dark theme', _darkModeEnabled, (
+            value,
+          ) {
+            setState(() => _darkModeEnabled = value);
+          }),
+          const SizedBox(height: 20),
+          // About Section
+          _buildSettingSection('About'),
+          _buildSimpleSetting('Version', '1.0.0'),
+          _buildSimpleSetting(
+            'Privacy Policy',
+            null,
+            onTap: () {
+              DialogUtil.showSnackbar(
+                context,
+                'Opening privacy policy...',
+                isError: false,
+              );
+            },
+          ),
+          _buildSimpleSetting(
+            'Terms of Service',
+            null,
+            onTap: () {
+              DialogUtil.showSnackbar(
+                context,
+                'Opening terms of service...',
+                isError: false,
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSettingSection(String title) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Text(
+        title,
+        style: const TextStyle(
+          color: Color(0xFFFF2E9E),
+          fontSize: 14,
+          fontWeight: FontWeight.bold,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildToggleSetting(
+    String title,
+    String subtitle,
+    bool value,
+    Function(bool) onChanged,
+  ) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color.fromARGB(255, 25, 45, 65),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: Colors.white12),
+      ),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                if (subtitle.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    subtitle,
+                    style: const TextStyle(color: Colors.white70, fontSize: 11),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          Switch(
+            value: value,
+            onChanged: onChanged,
+            activeThumbColor: const Color(0xFFFF2E9E),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSimpleSetting(
+    String title,
+    String? subtitle, {
+    VoidCallback? onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 8),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: const Color.fromARGB(255, 25, 45, 65),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: Colors.white12),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  if (subtitle != null) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      subtitle,
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            if (onTap != null)
+              const Icon(Icons.arrow_forward, color: Colors.white54, size: 20),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ============== GEOFENCING SCREEN ==============
+class GeofencingScreen extends StatefulWidget {
+  const GeofencingScreen({super.key});
+
+  @override
+  State<GeofencingScreen> createState() => _GeofencingScreenState();
+}
+
+class _GeofencingScreenState extends State<GeofencingScreen> {
+  final _firebaseService = FirebaseService();
+  final _zoneNameController = TextEditingController();
+  final _zoneTypeController = TextEditingController();
+  final _radiusController = TextEditingController();
+  String _selectedType = 'custom';
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color.fromARGB(255, 18, 32, 47),
+      appBar: AppBar(
+        backgroundColor: const Color.fromARGB(255, 18, 32, 47),
+        elevation: 0,
+        title: const Text(
+          'Safe Zones',
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: 20,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        leading: GestureDetector(
+          onTap: () => Navigator.pop(context),
+          child: Container(
+            margin: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              border: Border.all(color: Colors.white54),
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: const Icon(Icons.arrow_back, color: Colors.white54),
+          ),
+        ),
+      ),
+      body: Column(
+        children: [
+          // Add zone form
+          Padding(
+            padding: const EdgeInsets.all(16.0),
+            child: Column(
+              children: [
+                TextField(
+                  controller: _zoneNameController,
+                  decoration: InputDecoration(
+                    hintText: 'Zone Name',
+                    hintStyle: const TextStyle(color: Colors.white54),
+                    filled: true,
+                    fillColor: Colors.white12,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                  style: const TextStyle(color: Colors.white),
+                ),
+                const SizedBox(height: 12),
+                DropdownButton<String>(
+                  value: _selectedType,
+                  dropdownColor: const Color.fromARGB(255, 30, 45, 60),
+                  items: ['home', 'work', 'custom'].map((String value) {
+                    return DropdownMenuItem<String>(
+                      value: value,
+                      child: Text(
+                        value.toUpperCase(),
+                        style: const TextStyle(color: Colors.white),
+                      ),
+                    );
+                  }).toList(),
+                  onChanged: (String? newValue) {
+                    setState(() {
+                      _selectedType = newValue ?? 'custom';
+                    });
+                  },
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _radiusController,
+                  keyboardType: TextInputType.number,
+                  decoration: InputDecoration(
+                    hintText: 'Radius (meters)',
+                    hintStyle: const TextStyle(color: Colors.white54),
+                    filled: true,
+                    fillColor: Colors.white12,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                  style: const TextStyle(color: Colors.white),
+                ),
+                const SizedBox(height: 12),
+                GestureDetector(
+                  onTap: _createZone,
+                  child: Container(
+                    width: double.infinity,
+                    height: 50,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFD32F2F),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: const Center(
+                      child: Text(
+                        'Add Safe Zone',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const Divider(color: Colors.white12),
+          // Safe zones list
+          Expanded(
+            child: StreamBuilder<QuerySnapshot>(
+              stream: _firebaseService.getSafeZonesStream(),
+              builder: (context, snapshot) {
+                if (snapshot.connectionState == ConnectionState.waiting) {
+                  return const Center(
+                    child: CircularProgressIndicator(color: Colors.white),
+                  );
+                }
+
+                if (snapshot.hasError) {
+                  return Center(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Icon(
+                          Icons.error_outline,
+                          color: Colors.red,
+                          size: 64,
+                        ),
+                        const SizedBox(height: 16),
+                        Text(
+                          'Error loading zones: ${snapshot.error}',
+                          style: const TextStyle(
+                            color: Colors.white60,
+                            fontSize: 14,
+                          ),
+                          textAlign: TextAlign.center,
+                        ),
+                      ],
+                    ),
+                  );
+                }
+
+                if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
+                  return const Center(
+                    child: Text(
+                      'No safe zones yet',
+                      style: TextStyle(color: Colors.white54),
+                    ),
+                  );
+                }
+
+                final zones = snapshot.data!.docs
+                    .map(
+                      (doc) =>
+                          SafeZone.fromMap(doc.data() as Map<String, dynamic>),
+                    )
+                    .toList();
+
+                return ListView.builder(
+                  itemCount: zones.length,
+                  itemBuilder: (context, index) {
+                    final zone = zones[index];
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16.0,
+                        vertical: 8.0,
+                      ),
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: Colors.white12,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: Colors.white24),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.all(12.0),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      zone.name,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      '${zone.type.toUpperCase()} • ${zone.radiusMeters.toInt()}m radius',
+                                      style: const TextStyle(
+                                        color: Colors.white54,
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              GestureDetector(
+                                onTap: () => _deleteZone(zone.id),
+                                child: Container(
+                                  padding: const EdgeInsets.all(8),
+                                  decoration: BoxDecoration(
+                                    color: Colors.red.withValues(alpha: 0.2),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: const Icon(
+                                    Icons.delete,
+                                    color: Color(0xFFD32F2F),
+                                    size: 20,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _createZone() async {
+    if (_zoneNameController.text.isEmpty || _radiusController.text.isEmpty) {
+      DialogUtil.showSnackbar(context, 'Please fill all fields', isError: true);
+      return;
+    }
+
+    try {
+      final position = LocationService().getLastKnownPosition();
+      if (position == null) {
+        DialogUtil.showSnackbar(
+          context,
+          'Unable to get current location',
+          isError: true,
+        );
+        return;
+      }
+
+      final zone = SafeZone(
+        id: DateTime.now().millisecondsSinceEpoch.toString(),
+        name: _zoneNameController.text,
+        type: _selectedType,
+        latitude: position.latitude,
+        longitude: position.longitude,
+        radiusMeters: double.parse(_radiusController.text),
+        createdAt: DateTime.now(),
+      );
+
+      await _firebaseService.addSafeZone(zone);
+
+      _zoneNameController.clear();
+      _radiusController.clear();
+
+      if (mounted) {
+        DialogUtil.showSnackbar(context, 'Safe zone created', isError: false);
+      }
+    } catch (e) {
+      if (mounted) {
+        DialogUtil.showSnackbar(context, 'Error: $e', isError: true);
+      }
+    }
+  }
+
+  void _deleteZone(String zoneId) async {
+    try {
+      await _firebaseService.removeSafeZone(zoneId);
+      if (mounted) {
+        DialogUtil.showSnackbar(context, 'Safe zone deleted', isError: false);
+      }
+    } catch (e) {
+      if (mounted) {
+        DialogUtil.showSnackbar(context, 'Error: $e', isError: true);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _zoneNameController.dispose();
+    _zoneTypeController.dispose();
+    _radiusController.dispose();
+    super.dispose();
+  }
+}
+
+// ============== MAP SCREEN ==============
+class MapScreen extends StatefulWidget {
+  final List<TrackedContact> contacts;
+  final String? selectedContactId;
+
+  const MapScreen({super.key, required this.contacts, this.selectedContactId});
+
+  @override
+  State<MapScreen> createState() => _MapScreenState();
+}
+
+class _MapScreenState extends State<MapScreen> {
+  late GoogleMapController _mapController;
+  Set<Marker> _markers = {};
+  Position? _currentPosition;
+
+  @override
+  void initState() {
+    super.initState();
+    _initializeMap();
+  }
+
+  Future<void> _initializeMap() async {
+    final position = await LocationService().getCurrentLocation();
+    if (position != null) {
+      setState(() {
+        _currentPosition = position;
+        _updateMarkers();
+      });
+    }
+  }
+
+  void _updateMarkers() {
+    final markers = <Marker>{};
+
+    // Add current user location
+    if (_currentPosition != null) {
+      markers.add(
+        Marker(
+          markerId: const MarkerId('current'),
+          position: LatLng(
+            _currentPosition!.latitude,
+            _currentPosition!.longitude,
+          ),
+          infoWindow: const InfoWindow(title: 'Your Location'),
+          icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueBlue),
+        ),
+      );
+    }
+
+    // Add tracked contacts
+    for (final contact in widget.contacts) {
+      markers.add(
+        Marker(
+          markerId: MarkerId(contact.id),
+          position: LatLng(contact.latitude, contact.longitude),
+          infoWindow: InfoWindow(
+            title: contact.name,
+            snippet: contact.distance,
+          ),
+          icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueRed),
+        ),
+      );
+    }
+
+    setState(() {
+      _markers = markers;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color.fromARGB(255, 18, 32, 47),
+      appBar: AppBar(
+        backgroundColor: const Color.fromARGB(255, 18, 32, 47),
+        elevation: 0,
+        title: const Text(
+          'Live Map',
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: 20,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        leading: GestureDetector(
+          onTap: () => Navigator.pop(context),
+          child: Container(
+            margin: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              border: Border.all(color: Colors.white54),
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: const Icon(Icons.arrow_back, color: Colors.white54),
+          ),
+        ),
+      ),
+      body: _currentPosition != null
+          ? GoogleMap(
+              initialCameraPosition: CameraPosition(
+                target: LatLng(
+                  _currentPosition!.latitude,
+                  _currentPosition!.longitude,
+                ),
+                zoom: 14,
+              ),
+              markers: _markers,
+              onMapCreated: (controller) {
+                _mapController = controller;
+              },
+              myLocationEnabled: true,
+              myLocationButtonEnabled: true,
+              zoomControlsEnabled: true,
+            )
+          : Center(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  const CircularProgressIndicator(color: Color(0xFFFF2E9E)),
+                  const SizedBox(height: 16),
+                  const Text(
+                    'Loading map...',
+                    style: TextStyle(color: Colors.white),
+                  ),
+                ],
+              ),
+            ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _mapController.dispose();
+    super.dispose();
+  }
+}
+
+// ============== HOME SCREEN ==============
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({super.key});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  // Mock tracked contacts data
+  List<TrackedContact> trackedContacts = [
+    TrackedContact(
+      id: '1',
+      name: 'Sarah Johnson',
+      phone: '+1 234-567-8900',
+      latitude: 40.7128,
+      longitude: -74.0060,
+      lastUpdate: DateTime.now(),
+      status: 'Moving',
+      distance: '2.5 km away',
+    ),
+    TrackedContact(
+      id: '2',
+      name: 'Mike Anderson',
+      phone: '+1 234-567-8901',
+      latitude: 40.7580,
+      longitude: -73.9855,
+      lastUpdate: DateTime.now().subtract(const Duration(minutes: 5)),
+      status: 'Stationary',
+      distance: '5.2 km away',
+    ),
+    TrackedContact(
+      id: '3',
+      name: 'Emma Davis',
+      phone: '+1 234-567-8902',
+      latitude: 40.6892,
+      longitude: -74.0445,
+      lastUpdate: DateTime.now().subtract(const Duration(minutes: 12)),
+      status: 'Moving',
+      distance: '8.1 km away',
+    ),
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    // Initialize local notifications with context for navigation
+    Future.microtask(() {
+      if (mounted) {
+        LocalNotificationHandler().initializeLocalNotifications(context);
+      }
+      // Start continuous location updates to Firestore every 30 seconds
+      LocationService().startContinuousLocationUpdates();
+    });
+  }
+
+  @override
+  void dispose() {
+    // Stop continuous location updates when leaving home screen
+    LocationService().stopContinuousLocationUpdates();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color.fromARGB(255, 18, 32, 47),
+      appBar: AppBar(
+        backgroundColor: const Color.fromARGB(255, 18, 32, 47),
+        elevation: 0,
+        title: const Text(
+          'Steve Finder',
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: 24,
+            fontWeight: FontWeight.bold,
+            fontFamily: 'Inter',
+          ),
+        ),
+        centerTitle: false,
+        actions: [
+          Padding(
+            padding: const EdgeInsets.all(16.0),
+            child: GestureDetector(
+              onTap: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (context) => const SettingsScreen(),
+                  ),
+                );
+              },
+              child: Container(
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.white54),
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                padding: const EdgeInsets.all(8),
+                child: const Icon(Icons.settings, color: Colors.white54),
+              ),
+            ),
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          // Emergency SOS Button
+          Padding(
+            padding: const EdgeInsets.all(16.0),
+            child: GestureDetector(
+              onTap: () {
+                _showSOSDialog();
+              },
+              child: Container(
+                width: double.infinity,
+                height: 80,
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [Color(0xFFFF2E9E), Color(0xFFD32F2F)],
+                  ),
+                  borderRadius: BorderRadius.circular(20),
+                  boxShadow: [
+                    BoxShadow(
+                      color: const Color(0xFFD32F2F).withValues(alpha: 0.4),
+                      blurRadius: 15,
+                      offset: const Offset(0, 5),
+                    ),
+                  ],
+                ),
+                child: const Center(
+                  child: Text(
+                    'EMERGENCY SOS',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 22,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'Inter',
+                      letterSpacing: 1.5,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          // Tracked Contacts List
+          Expanded(
+            child: ListView.builder(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              itemCount: trackedContacts.length,
+              itemBuilder: (context, index) {
+                final contact = trackedContacts[index];
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 12.0),
+                  child: GestureDetector(
+                    onTap: () {
+                      _showContactDetails(context, contact);
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: const Color.fromARGB(255, 25, 45, 65),
+                        borderRadius: BorderRadius.circular(15),
+                        border: Border.all(color: Colors.white12, width: 1),
+                      ),
+                      child: Column(
+                        children: [
+                          // Contact header
+                          Row(
+                            children: [
+                              // Avatar
+                              Container(
+                                width: 50,
+                                height: 50,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  gradient: LinearGradient(
+                                    colors: [
+                                      const Color(
+                                        0xFFFF2E9E,
+                                      ).withValues(alpha: 0.7),
+                                      const Color(
+                                        0xFFD32F2F,
+                                      ).withValues(alpha: 0.7),
+                                    ],
+                                  ),
+                                ),
+                                child: Center(
+                                  child: Text(
+                                    contact.name[0],
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 24,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              // Contact info
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      contact.name,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.bold,
+                                        fontFamily: 'Inter',
+                                      ),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      contact.phone,
+                                      style: TextStyle(
+                                        color: Colors.white70,
+                                        fontSize: 12,
+                                        fontFamily: 'Inter',
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              // Status indicator
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 6,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: contact.status == 'Moving'
+                                      ? const Color(
+                                          0xFFD32F2F,
+                                        ).withValues(alpha: 0.3)
+                                      : const Color(
+                                          0xFF4CAF50,
+                                        ).withValues(alpha: 0.3),
+                                  borderRadius: BorderRadius.circular(20),
+                                  border: Border.all(
+                                    color: contact.status == 'Moving'
+                                        ? const Color(0xFFD32F2F)
+                                        : const Color(0xFF4CAF50),
+                                  ),
+                                ),
+                                child: Text(
+                                  contact.status,
+                                  style: TextStyle(
+                                    color: contact.status == 'Moving'
+                                        ? const Color(0xFFFF6B6B)
+                                        : const Color(0xFF4CAF50),
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          // Location info
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      const Icon(
+                                        Icons.location_on,
+                                        color: Color(0xFFFF2E9E),
+                                        size: 16,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        contact.distance,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    'Last update: ${_formatTime(contact.lastUpdate)}',
+                                    style: TextStyle(
+                                      color: Colors.white60,
+                                      fontSize: 11,
+                                      fontFamily: 'Inter',
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              // Action buttons
+                              Row(
+                                children: [
+                                  GestureDetector(
+                                    onTap: () {
+                                      // Call action
+                                      ScaffoldMessenger.of(
+                                        context,
+                                      ).showSnackBar(
+                                        SnackBar(
+                                          content: Text(
+                                            'Calling ${contact.name}...',
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                    child: Container(
+                                      padding: const EdgeInsets.all(8),
+                                      decoration: BoxDecoration(
+                                        color: const Color(
+                                          0xFF4CAF50,
+                                        ).withValues(alpha: 0.2),
+                                        borderRadius: BorderRadius.circular(8),
+                                      ),
+                                      child: const Icon(
+                                        Icons.call,
+                                        color: Color(0xFF4CAF50),
+                                        size: 18,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  GestureDetector(
+                                    onTap: () {
+                                      // Message action
+                                      ScaffoldMessenger.of(
+                                        context,
+                                      ).showSnackBar(
+                                        SnackBar(
+                                          content: Text(
+                                            'Opening SMS for ${contact.name}...',
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                    child: Container(
+                                      padding: const EdgeInsets.all(8),
+                                      decoration: BoxDecoration(
+                                        color: const Color(
+                                          0xFF2196F3,
+                                        ).withValues(alpha: 0.2),
+                                        borderRadius: BorderRadius.circular(8),
+                                      ),
+                                      child: const Icon(
+                                        Icons.sms,
+                                        color: Color(0xFF2196F3),
+                                        size: 18,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          // Bottom navigation
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: const Color.fromARGB(255, 25, 45, 65),
+              borderRadius: const BorderRadius.only(
+                topLeft: Radius.circular(20),
+                topRight: Radius.circular(20),
+              ),
+              border: Border(top: BorderSide(color: Colors.white12, width: 1)),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                _buildNavButton(Icons.home, 'Home', true),
+                _buildNavButton(Icons.people, 'Contacts', false),
+                _buildNavButton(Icons.history, 'History', false),
+                _buildNavButton(Icons.person, 'Profile', false),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildNavButton(IconData icon, String label, bool isActive) {
+    return GestureDetector(
+      onTap: () {
+        if (label == 'Contacts') {
+          Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (context) => const EmergencyContactsScreen(),
+            ),
+          );
+        }
+      },
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            icon,
+            color: isActive ? const Color(0xFFFF2E9E) : Colors.white54,
+            size: 24,
+          ),
+          const SizedBox(height: 4),
+          Text(
+            label,
+            style: TextStyle(
+              color: isActive ? const Color(0xFFFF2E9E) : Colors.white54,
+              fontSize: 10,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showSOSDialog() {
+    showDialog(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color.fromARGB(255, 25, 45, 65),
+        title: const Text(
+          'Emergency SOS',
+          style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+        ),
+        content: const Text(
+          'Are you sure you want to send emergency alert to all contacts with your current location?',
+          style: TextStyle(color: Colors.white70),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text(
+              'Cancel',
+              style: TextStyle(color: Colors.white54),
+            ),
+          ),
+          GestureDetector(
+            onTap: () async {
+              Navigator.pop(dialogContext);
+              // Get current location and send SOS
+              final position = await LocationService().getCurrentLocation();
+              if (position != null) {
+                final contactsCount = trackedContacts.length;
+
+                // Send SOS alert to Firebase
+                await FirebaseService().sendSOSAlert(
+                  position.latitude,
+                  position.longitude,
+                );
+
+                // Show local notification
+                await LocalNotificationHandler().showSOSAlertNotification(
+                  'Multiple Contacts',
+                  contactsCount,
+                  title: 'Emergency SOS Alert',
+                  body:
+                      'Alert sent to $contactsCount contacts with your location',
+                );
+              }
+              if (mounted) {
+                DialogUtil.showSnackbar(
+                  context,
+                  'Emergency alert sent to all contacts!',
+                  isError: false,
+                );
+              }
+            },
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+              decoration: BoxDecoration(
+                color: const Color(0xFFD32F2F),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: const Text(
+                'Send SOS',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showContactDetails(BuildContext context, TrackedContact contact) {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color.fromARGB(255, 25, 45, 65),
+      builder: (context) => Container(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              contact.name,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 20,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            const SizedBox(height: 20),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                _buildActionButton(Icons.call, 'Call', Colors.green, () {
+                  Navigator.pop(context);
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('Calling ${contact.name}...')),
+                  );
+                }),
+                _buildActionButton(Icons.sms, 'Message', Colors.blue, () {
+                  Navigator.pop(context);
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('SMS to ${contact.name}...')),
+                  );
+                }),
+                _buildActionButton(Icons.map, 'Map', Colors.red, () {
+                  Navigator.pop(context);
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (context) => MapScreen(
+                        contacts: trackedContacts,
+                        selectedContactId: contact.id,
+                      ),
+                    ),
+                  );
+                }),
+              ],
+            ),
+            const SizedBox(height: 16),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                _buildActionButton(
+                  Icons.history,
+                  'History',
+                  const Color(0xFFFF2E9E),
+                  () {
+                    Navigator.pop(context);
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (context) => const HistoryScreen(),
+                      ),
+                    );
+                  },
+                ),
+                _buildActionButton(
+                  Icons.person,
+                  'Profile',
+                  const Color(0xFFD32F2F),
+                  () {
+                    Navigator.pop(context);
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (context) => const ProfileScreen(),
+                      ),
+                    );
+                  },
+                ),
+              ],
+            ),
+            const SizedBox(height: 20),
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: Colors.white10,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Location Details',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 14,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  _buildDetailRow('Distance:', contact.distance),
+                  _buildDetailRow('Latitude:', contact.latitude.toString()),
+                  _buildDetailRow('Longitude:', contact.longitude.toString()),
+                  _buildDetailRow('Status:', contact.status),
+                  _buildDetailRow(
+                    'Last Update:',
+                    _formatTime(contact.lastUpdate),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildActionButton(
+    IconData icon,
+    String label,
+    Color color,
+    VoidCallback onTap,
+  ) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Column(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: 0.2),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(icon, color: color, size: 24),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            label,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDetailRow(String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text(
+            label,
+            style: const TextStyle(color: Colors.white70, fontSize: 12),
+          ),
+          Text(
+            value,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _formatTime(DateTime dateTime) {
+    final now = DateTime.now();
+    final difference = now.difference(dateTime);
+
+    if (difference.inSeconds < 60) {
+      return '${difference.inSeconds}s ago';
+    } else if (difference.inMinutes < 60) {
+      return '${difference.inMinutes}m ago';
+    } else if (difference.inHours < 24) {
+      return '${difference.inHours}h ago';
+    } else {
+      return '${difference.inDays}d ago';
+    }
+  }
+}
+
+// ============== MODEL CLASS ==============
+class TrackedContact {
+  final String id;
+  final String name;
+  final String phone;
+  final double latitude;
+  final double longitude;
+  final DateTime lastUpdate;
+  final String status;
+  final String distance;
+
+  TrackedContact({
+    required this.id,
+    required this.name,
+    required this.phone,
+    required this.latitude,
+    required this.longitude,
+    required this.lastUpdate,
+    required this.status,
+    required this.distance,
+  });
+}
