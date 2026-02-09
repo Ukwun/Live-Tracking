@@ -14,6 +14,7 @@ import 'utils/validators.dart';
 import 'utils/logger.dart';
 import 'utils/error_handler.dart';
 import 'utils/dialog_util.dart';
+import 'screens/chat_screen.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -4452,6 +4453,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   children: [
                     _buildNavButton(Icons.home, 'Home', true),
                     _buildNavButton(Icons.people, 'Contacts', false),
+                    _buildNavButton(Icons.chat_bubble_outline, 'Chat', false),
                     _buildNavButton(Icons.history, 'History', false),
                     _buildNavButton(Icons.person, 'Profile', false),
                   ],
@@ -4472,6 +4474,16 @@ class _HomeScreenState extends State<HomeScreen> {
             context,
             MaterialPageRoute(
               builder: (context) => const EmergencyContactsScreen(),
+            ),
+          );
+        } else if (label == 'Chat') {
+          // Get the current user's name for the chatbot
+          final user = FirebaseAuth.instance.currentUser;
+          final userName = user?.displayName ?? 'User';
+          Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (context) => ChatScreen(userName: userName),
             ),
           );
         }
