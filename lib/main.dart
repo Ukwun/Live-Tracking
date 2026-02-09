@@ -977,6 +977,59 @@ class LocalNotificationHandler {
     }
   }
 
+  // Show geofence event notification
+  Future<void> showGeofenceNotification(
+    String zoneName,
+    String eventType, // 'entry' or 'exit'
+  ) async {
+    try {
+      final String title = eventType == 'entry'
+          ? '📍 Entered Zone'
+          : '📍 Left Zone';
+      final String body = eventType == 'entry'
+          ? 'You entered $zoneName'
+          : 'You left $zoneName';
+
+      const AndroidNotificationDetails androidPlatformChannelSpecifics =
+          AndroidNotificationDetails(
+            'geofence_alerts',
+            'Geofence Alerts',
+            channelDescription: 'Notifications for geofence entry/exit',
+            importance: Importance.high,
+            priority: Priority.high,
+            playSound: true,
+            enableLights: true,
+            enableVibration: true,
+            color: Color(0xFF4CAF50),
+          );
+
+      final DarwinNotificationDetails iosPlatformChannelSpecifics =
+          DarwinNotificationDetails(
+            presentAlert: true,
+            presentBadge: true,
+            presentSound: true,
+            sound: 'default',
+          );
+
+      final NotificationDetails platformChannelSpecifics = NotificationDetails(
+        android: androidPlatformChannelSpecifics,
+        iOS: iosPlatformChannelSpecifics,
+      );
+
+      await _flutterLocalNotificationsPlugin.show(
+        DateTime.now().millisecond,
+        title,
+        body,
+        platformChannelSpecifics,
+        payload: 'geofence_${eventType}_$zoneName',
+      );
+
+      Logger.info('Geofence notification shown: $zoneName - $eventType');
+    } catch (e) {
+      Logger.error('Error showing geofence notification', e);
+    }
+  }
+
   // Handle notification response (when user taps notification)
   void _handleNotificationResponse(
     NotificationResponse response,
@@ -3958,6 +4011,7 @@ class _HomeScreenState extends State<HomeScreen> {
         LocalNotificationHandler().initializeLocalNotifications(context);
       }
       // Start continuous location updates to Firestore every 30 seconds
+      // This automatically checks geofences every sync
       LocationService().startContinuousLocationUpdates();
     });
   }
