@@ -1,3 +1,5 @@
+library;
+
 /// Application-wide constants and configuration values
 ///
 /// This file consolidates all magic numbers and hardcoded values

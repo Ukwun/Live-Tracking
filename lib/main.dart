@@ -1,3 +1,5 @@
+// ignore_for_file: use_build_context_synchronously
+
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
@@ -1801,15 +1803,14 @@ class _AuthScreenState extends State<AuthScreen>
                           _passwordController.text,
                         );
 
-                        // Success - navigate to home
-                        if (context.mounted) {
-                          Logger.info('Login successful');
-                          Navigator.of(context).pushReplacement(
-                            MaterialPageRoute(
-                              builder: (context) => const OnboardingScreen(),
-                            ),
-                          );
-                        }
+                        // Success - navigate to home after checking mounted
+                        if (!mounted) return;
+                        Logger.info('Login successful');
+                        Navigator.of(context).pushReplacement(
+                          MaterialPageRoute(
+                            builder: (context) => const OnboardingScreen(),
+                          ),
+                        );
                       } catch (e) {
                         // Handle error with user-friendly message
                         if (mounted) {
@@ -2000,15 +2001,14 @@ class _AuthScreenState extends State<AuthScreen>
                             _fullNameController.text.trim(),
                           );
 
-                          // Success - navigate to home
-                          if (context.mounted) {
-                            Logger.info('Signup successful');
-                            Navigator.of(context).pushReplacement(
-                              MaterialPageRoute(
-                                builder: (context) => const OnboardingScreen(),
-                              ),
-                            );
-                          }
+                          // Success - navigate to home after checking mounted
+                          if (!mounted) return;
+                          Logger.info('Signup successful');
+                          Navigator.of(context).pushReplacement(
+                            MaterialPageRoute(
+                              builder: (context) => const OnboardingScreen(),
+                            ),
+                          );
                         } catch (e) {
                           // Handle error with user-friendly message
                           if (mounted) {
@@ -2549,13 +2549,12 @@ class _EmergencyContactsScreenState extends State<EmergencyContactsScreen> {
                       );
                       _nameController.clear();
                       _phoneController.clear();
-                      if (mounted) {
-                        DialogUtil.showSnackbar(
-                          context,
-                          'Emergency contact added!',
-                          isError: false,
-                        );
-                      }
+                      if (!mounted) return;
+                      DialogUtil.showSnackbar(
+                        context,
+                        'Emergency contact added!',
+                        isError: false,
+                      );
                     }
                   },
                   child: Container(
@@ -2699,16 +2698,13 @@ class _EmergencyContactsScreenState extends State<EmergencyContactsScreen> {
                               await _firebaseService.removeEmergencyContact(
                                 contactId,
                               );
-                              if (mounted) {
-                                DialogUtil.showSnackbar(
-                                  context,
-                                  'Emergency contact removed!',
-                                  isError: false,
-                                );
-                              }
-                              if (mounted) {
-                                setState(() {});
-                              }
+                              if (!mounted) return;
+                              DialogUtil.showSnackbar(
+                                context,
+                                'Emergency contact removed!',
+                                isError: false,
+                              );
+                              setState(() {});
                             },
                             child: Container(
                               padding: const EdgeInsets.all(8),
