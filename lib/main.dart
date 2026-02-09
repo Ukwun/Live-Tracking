@@ -3910,6 +3910,10 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
+  GoogleMapController? _mapController;
+  LatLng? _userLocation;
+  Set<Marker> _markers = {};
+  
   // Mock tracked contacts data
   List<TrackedContact> trackedContacts = [
     TrackedContact(
@@ -3947,6 +3951,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    _initializeMap();
     // Initialize local notifications with context for navigation
     Future.microtask(() {
       if (mounted) {
@@ -3957,8 +3962,51 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
+  Future<void> _initializeMap() async {
+    try {
+      final position = await Geolocator.getCurrentPosition(
+        desiredAccuracy: LocationAccuracy.high,
+      );
+      setState(() {
+        _userLocation = LatLng(position.latitude, position.longitude);
+      });
+      _createMarkers();
+    } catch (e) {
+      Logger.error('Error initializing map', e);
+      // Use default location if permission denied
+      setState(() {
+        _userLocation = const LatLng(40.7128, -74.0060);
+      });
+      _createMarkers();
+    }
+  }
+
+  void _createMarkers() {
+    final markerSet = <Marker>{};
+    for (final contact in trackedContacts) {
+      markerSet.add(
+        Marker(
+          markerId: MarkerId(contact.id),
+          position: LatLng(contact.latitude, contact.longitude),
+          infoWindow: InfoWindow(title: contact.name, snippet: contact.status),
+          icon: BitmapDescriptor.defaultMarkerWithHue(
+            contact.status == 'Moving' 
+              ? BitmapDescriptor.hueRed 
+              : BitmapDescriptor.hueGreen,
+          ),
+        ),
+      );
+    }
+    if (mounted) {
+      setState(() {
+        _markers = markerSet;
+      });
+    }
+  }
+
   @override
   void dispose() {
+    _mapController?.dispose();
     // Stop continuous location updates when leaving home screen
     LocationService().stopContinuousLocationUpdates();
     super.dispose();
@@ -4005,8 +4053,28 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ],
       ),
-      body: Column(
+      body: Stack(
         children: [
+          // Map background
+          _userLocation != null
+              ? GoogleMap(
+                  onMapCreated: (controller) {
+                    _mapController = controller;
+                  },
+                  initialCameraPosition: CameraPosition(
+                    target: _userLocation!,
+                    zoom: 12,
+                  ),
+                  markers: _markers,
+                  myLocationEnabled: true,
+                  myLocationButtonEnabled: false,
+                  zoomControlsEnabled: false,
+                  mapToolbarEnabled: false,
+                )
+              : Container(color: const Color.fromARGB(255, 18, 32, 47)),
+          // Content on top of map
+          Column(
+            children: [
           // Emergency SOS Button
           Padding(
             padding: const EdgeInsets.all(16.0),
@@ -4291,6 +4359,8 @@ class _HomeScreenState extends State<HomeScreen> {
               ],
             ),
           ),
+        ],
+      ),
         ],
       ),
     );
