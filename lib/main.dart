@@ -4112,21 +4112,21 @@ class _HomeScreenState extends State<HomeScreen> {
             children: [
               // Emergency SOS Button
               Padding(
-                padding: const EdgeInsets.all(16.0),
+                padding: const EdgeInsets.fromLTRB(16.0, 16.0, 16.0, 12.0),
                 child: GestureDetector(
                   onTap: () {
                     _showSOSDialog();
                   },
                   child: Container(
                     width: double.infinity,
-                    height: 80,
+                    height: 65,
                     decoration: BoxDecoration(
                       gradient: const LinearGradient(
                         begin: Alignment.topLeft,
                         end: Alignment.bottomRight,
                         colors: [Color(0xFFFF2E9E), Color(0xFFD32F2F)],
                       ),
-                      borderRadius: BorderRadius.circular(20),
+                      borderRadius: BorderRadius.circular(16),
                       boxShadow: [
                         BoxShadow(
                           color: const Color(0xFFD32F2F).withValues(alpha: 0.4),
@@ -4140,7 +4140,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         'EMERGENCY SOS',
                         style: TextStyle(
                           color: Colors.white,
-                          fontSize: 22,
+                          fontSize: 20,
                           fontWeight: FontWeight.bold,
                           fontFamily: 'Inter',
                           letterSpacing: 1.5,
@@ -4382,7 +4382,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
               // Bottom navigation
               Container(
-                padding: const EdgeInsets.all(16),
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
                 decoration: BoxDecoration(
                   color: const Color.fromARGB(255, 25, 45, 65),
                   borderRadius: const BorderRadius.only(
