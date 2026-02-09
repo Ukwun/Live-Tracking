@@ -1,0 +1,193 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ============== HELPER FUNCTIONS ==============
+    
+    // Check if user is authenticated
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    
+    // Check if user owns the document
+    function isOwner(userId) {
+      return request.auth.uid == userId;
+    }
+    
+    // Check if request is from the document owner
+    function isDocumentOwner() {
+      return request.auth.uid == resource.data.userId;
+    }
+    
+    // Validate user data structure
+    function isValidUserData() {
+      let data = request.resource.data;
+      return data.keys().hasAll(['email', 'fullName', 'createdAt']) &&
+             data.email is string &&
+             data.fullName is string &&
+             data.createdAt is timestamp;
+    }
+    
+    // Validate emergency contact
+    function isValidEmergencyContact() {
+      let data = request.resource.data;
+      return data.keys().hasAll(['name', 'phone', 'userId', 'createdAt']) &&
+             data.name is string &&
+             data.phone is string &&
+             data.userId is string &&
+             data.createdAt is timestamp &&
+             data.name.size() > 0 &&
+             data.phone.size() >= 10;
+    }
+    
+    // Validate safe zone
+    function isValidSafeZone() {
+      let data = request.resource.data;
+      return data.keys().hasAll(['name', 'type', 'latitude', 'longitude', 'radiusMeters', 'userId', 'createdAt']) &&
+             data.name is string &&
+             data.type in ['home', 'work', 'custom'] &&
+             data.latitude is number &&
+             data.longitude is number &&
+             data.radiusMeters is number &&
+             data.userId is string &&
+             data.createdAt is timestamp &&
+             data.latitude >= -90 && data.latitude <= 90 &&
+             data.longitude >= -180 && data.longitude <= 180 &&
+             data.radiusMeters > 0 && data.radiusMeters <= 5000;
+    }
+    
+    // Validate geofence event
+    function isValidGeofenceEvent() {
+      let data = request.resource.data;
+      return data.keys().hasAll(['zoneId', 'zoneName', 'eventType', 'latitude', 'longitude', 'userId', 'timestamp']) &&
+             data.zoneId is string &&
+             data.zoneName is string &&
+             data.eventType in ['entry', 'exit'] &&
+             data.latitude is number &&
+             data.longitude is number &&
+             data.userId is string &&
+             data.timestamp is timestamp;
+    }
+    
+    // Validate SOS alert
+    function isValidSOSAlert() {
+      let data = request.resource.data;
+      return data.keys().hasAll(['userId', 'latitude', 'longitude', 'timestamp', 'status']) &&
+             data.userId is string &&
+             data.latitude is number &&
+             data.longitude is number &&
+             data.timestamp is timestamp &&
+             data.status in ['active', 'completed', 'cancelled'];
+    }
+    
+    // ============== USER DOCUMENT RULES ==============
+    
+    match /users/{userId} {
+      // Users can only read/write their own document
+      allow read: if isSignedIn() && isOwner(userId);
+      
+      allow create: if isSignedIn() && 
+                       isOwner(userId) && 
+                       isValidUserData() &&
+                       request.resource.data.userId == userId;
+      
+      allow update: if isSignedIn() && 
+                       isOwner(userId);
+      
+      allow delete: if false; // Prevent user deletion via Firestore (use Cloud Function)
+      
+      // ============== EMERGENCY CONTACTS SUBCOLLECTION ==============
+      
+      match /emergencyContacts/{contactId} {
+        // Users can read all their emergency contacts
+        allow read: if isSignedIn() && isOwner(userId);
+        
+        // Users can create contacts (must belong to them)
+        allow create: if isSignedIn() && 
+                         isOwner(userId) && 
+                         isValidEmergencyContact() &&
+                         request.resource.data.userId == userId;
+        
+        // Users can update their own contacts
+        allow update: if isSignedIn() && 
+                         isOwner(userId) && 
+                         isValidEmergencyContact() &&
+                         resource.data.userId == userId;
+        
+        // Users can delete their own contacts
+        allow delete: if isSignedIn() && 
+                         isOwner(userId) && 
+                         resource.data.userId == userId;
+      }
+      
+      // ============== SAFE ZONES SUBCOLLECTION ==============
+      
+      match /safeZones/{zoneId} {
+        // Users can read all their safe zones
+        allow read: if isSignedIn() && isOwner(userId);
+        
+        // Users can create zones (must belong to them)
+        allow create: if isSignedIn() && 
+                         isOwner(userId) && 
+                         isValidSafeZone() &&
+                         request.resource.data.userId == userId;
+        
+        // Users can update their own zones
+        allow update: if isSignedIn() && 
+                         isOwner(userId) && 
+                         isValidSafeZone() &&
+                         resource.data.userId == userId;
+        
+        // Users can delete their own zones
+        allow delete: if isSignedIn() && 
+                         isOwner(userId) && 
+                         resource.data.userId == userId;
+      }
+      
+      // ============== GEOFENCE EVENTS SUBCOLLECTION ==============
+      
+      match /geofenceEvents/{eventId} {
+        // Users can read their geofence events
+        allow read: if isSignedIn() && isOwner(userId);
+        
+        // Only server (via Cloud Functions) can write events
+        // but we allow the app to write for now with validation
+        allow create: if isSignedIn() && 
+                         isOwner(userId) && 
+                         isValidGeofenceEvent() &&
+                         request.resource.data.userId == userId;
+        
+        allow update: if false; // Events should not be updated
+        
+        allow delete: if false; // Events should not be deleted
+      }
+    }
+    
+    // ============== SOS ALERTS COLLECTION ==============
+    
+    match /sosAlerts/{alertId} {
+      // Users can read their own SOS alerts
+      allow read: if isSignedIn() && isDocumentOwner();
+      
+      // Users can create SOS alerts for themselves
+      allow create: if isSignedIn() && 
+                       request.resource.data.userId == request.auth.uid &&
+                       isValidSOSAlert() &&
+                       request.resource.data.userId == request.auth.uid;
+      
+      // Only server can update SOS alerts (via Cloud Functions)
+      allow update: if false;
+      
+      // Users can't delete SOS alerts (for audit trail)
+      allow delete: if false;
+    }
+    
+    // ============== DEFAULT DENY ==============
+    
+    // Deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

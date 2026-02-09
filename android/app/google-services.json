@@ -1,12 +1,47 @@
 {
-  "type": "service_account",
-  "project_id": "YOUR_PROJECT_ID",
-  "private_key_id": "YOUR_PRIVATE_KEY_ID",
-  "private_key": "YOUR_PRIVATE_KEY",
-  "client_email": "YOUR_CLIENT_EMAIL",
-  "client_id": "YOUR_CLIENT_ID",
-  "auth_uri": "https://accounts.google.com/o/oauth2/auth",
-  "token_uri": "https://accounts.google.com/o/oauth2/token",
-  "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
-  "client_x509_cert_url": "YOUR_CERT_URL"
+  "project_info": {
+    "project_number": "208356247367",
+    "project_id": "steve-finder",
+    "storage_bucket": "steve-finder.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:208356247367:android:135682890785a682e76e62",
+        "android_client_info": {
+          "package_name": "com.stevefinder.app"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "208356247367-f1shok5qhvg21gpt4cvl3tsvaqpvl1ui.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.stevefinder.app",
+            "certificate_hash": "924fc9716f999f353e9c2ea9070f8ef69efcac19"
+          }
+        },
+        {
+          "client_id": "208356247367-b2jn03gn95tfa201qv516gltfv9tmp0s.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA1cZ0MhR8EpScwiGb6mmSxbkGbNIM4nyA"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "208356247367-b2jn03gn95tfa201qv516gltfv9tmp0s.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
 }

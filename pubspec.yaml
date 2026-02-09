@@ -48,6 +48,9 @@ dependencies:
   
   # Notifications
   flutter_local_notifications: ^17.0.0
+  
+  # URL Launcher for SMS and phone calls
+  url_launcher: ^6.2.4
 
 dev_dependencies:
   flutter_test:
