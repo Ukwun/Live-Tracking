@@ -370,13 +370,3 @@ exports.getCallHistory = functions.https.onCall(async (data, context) => {
     throw new functions.https.HttpsError('internal', error.message);
   }
 });
-
-// Export all functions
-module.exports = {
-  getTwilioToken,
-  initiateSOSCall,
-  initiateSOSCallToAll,
-  sosCallStatus,
-  handleIncomingSOSCall,
-  getCallHistory,
-};
