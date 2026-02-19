@@ -8,9 +8,9 @@ class ChatScreen extends StatefulWidget {
   final String userName;
 
   const ChatScreen({
-    Key? key,
+    super.key,
     required this.userName,
-  }) : super(key: key);
+  });
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -131,6 +131,7 @@ class _ChatScreenState extends State<ChatScreen> {
           PopupMenuButton(
             itemBuilder: (context) => [
               PopupMenuItem(
+                onTap: _clearChat,
                 child: Row(
                   children: [
                     Icon(Icons.delete_outline, color: Colors.red),
@@ -138,7 +139,6 @@ class _ChatScreenState extends State<ChatScreen> {
                     Text('Clear Chat'),
                   ],
                 ),
-                onTap: _clearChat,
               ),
             ],
           ),
@@ -424,9 +424,9 @@ class ChatbotFloatingButton extends StatelessWidget {
   final String userName;
 
   const ChatbotFloatingButton({
-    Key? key,
+    super.key,
     required this.userName,
-  }) : super(key: key);
+  });
 
   @override
   Widget build(BuildContext context) {

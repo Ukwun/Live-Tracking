@@ -6,15 +6,29 @@ const functions = require('firebase-functions');
 const admin = require('firebase-admin');
 const twilio = require('twilio');
 
+// Load environment variables from .env.local if available (for local development)
+try {
+  require('dotenv').config({ path: __dirname + '/.env.local' });
+} catch (e) {
+  // dotenv not installed - OK, will use environment variables
+}
+
 // Initialize Firebase Admin SDK
 admin.initializeApp();
 
-// Twilio credentials (set in Firebase environment config)
+// Twilio credentials (from environment variables)
+// Set via: firebase functions:config:set or environment variables
 const TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID;
 const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
 const TWILIO_PHONE_NUMBER = process.env.TWILIO_PHONE_NUMBER; // Your Twilio number
-const TWILIO_API_KEY = process.env.TWILIO_API_KEY;
-const TWILIO_API_SECRET = process.env.TWILIO_API_SECRET;
+const TWILIO_API_KEY_SID = process.env.TWILIO_API_KEY_SID || process.env.TWILIO_API_KEY;
+const TWILIO_API_KEY_SECRET = process.env.TWILIO_API_KEY_SECRET || process.env.TWILIO_API_SECRET;
+
+// Validate credentials on startup
+if (!TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN || !TWILIO_PHONE_NUMBER) {
+  console.warn('⚠️ WARNING: Twilio credentials not fully configured. SOS calling will not work until credentials are set.');
+  console.warn('Set via: firebase functions:config:set twilio.account_sid="..." twilio.auth_token="..." twilio.phone_number="..."');
+}
 
 const twilioClient = twilio(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN);
 

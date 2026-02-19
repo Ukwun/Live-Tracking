@@ -1,6 +1,7 @@
 // ignore_for_file: use_build_context_synchronously
 
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
@@ -8,6 +9,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:http/http.dart' as http;
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'constants/app_constants.dart';
 import 'utils/validators.dart';
@@ -490,7 +492,7 @@ class FirebaseService {
     return const Stream.empty();
   }
 
-  // SOS Alert
+  // SOS Alert - Basic (stores alert without calls)
   Future<void> sendSOSAlert(double latitude, double longitude) async {
     try {
       final user = _auth.currentUser;
@@ -509,6 +511,7 @@ class FirebaseService {
           'longitude': longitude,
           'timestamp': FieldValue.serverTimestamp(),
           'contactsNotified': contacts.docs.length,
+          'type': 'alert',
         });
         Logger.info('SOS alert sent to ${contacts.docs.length} contacts');
       }
@@ -516,6 +519,140 @@ class FirebaseService {
       final appError = ErrorHandler.categorizeError(e, context: 'sos_alert');
       Logger.error('Error sending SOS alert: ${appError.userMessage}', e);
       // For SOS, we should rethrow so the UI can handle it
+      rethrow;
+    }
+  }
+
+  // SOS Calling - Initiates actual phone calls via Twilio Cloud Function
+  Future<Map<String, dynamic>> sendSOSCallsToAllContacts(
+    double latitude,
+    double longitude,
+  ) async {
+    try {
+      final user = _auth.currentUser;
+      if (user == null) {
+        throw Exception('User not authenticated');
+      }
+
+      // Get emergency contacts
+      final contactsSnapshot = await _firestore
+          .collection('users')
+          .doc(user.uid)
+          .collection('emergencyContacts')
+          .get();
+
+      if (contactsSnapshot.docs.isEmpty) {
+        Logger.warning('No emergency contacts found for SOS call');
+        return {
+          'success': false,
+          'message': 'No emergency contacts configured',
+          'callsMade': 0,
+        };
+      }
+
+      // Get ID token for authentication
+      final idToken = await user.getIdToken();
+
+      // Call Cloud Function via HTTP
+      final cloudFunctionUrl = Uri.parse(
+        'https://us-central1-steve-finder.cloudfunctions.net/initiateSOSCallToAll',
+      );
+
+      final response = await http
+          .post(
+            cloudFunctionUrl,
+            headers: {
+              'Authorization': 'Bearer $idToken',
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({
+              'data': {
+                'userId': user.uid,
+                'latitude': latitude,
+                'longitude': longitude,
+              },
+            }),
+          )
+          .timeout(const Duration(seconds: 30));
+
+      if (response.statusCode == 200 || response.statusCode == 201) {
+        final responseData = jsonDecode(response.body) as Map<String, dynamic>;
+        final resultData =
+            responseData['result'] as Map<String, dynamic>? ?? responseData;
+
+        Logger.info(
+          'SOS calls initiated: ${resultData['successCount'] ?? resultData['totalCalls'] ?? 0} contacts',
+        );
+
+        return resultData;
+      } else {
+        throw Exception(
+          'Cloud Function error: ${response.statusCode} - ${response.body}',
+        );
+      }
+    } catch (e) {
+      final appError = ErrorHandler.categorizeError(e, context: 'sos_calling');
+      Logger.error('Error initiating SOS calls: ${appError.userMessage}', e);
+      rethrow;
+    }
+  }
+
+  // SOS Calling - Single contact
+  Future<Map<String, dynamic>> sendSOSCallToContact(
+    String contactId,
+    String contactPhone,
+    String contactName,
+    double latitude,
+    double longitude,
+  ) async {
+    try {
+      final user = _auth.currentUser;
+      if (user == null) {
+        throw Exception('User not authenticated');
+      }
+
+      // Get ID token for authentication
+      final idToken = await user.getIdToken();
+
+      // Call Cloud Function via HTTP
+      final cloudFunctionUrl = Uri.parse(
+        'https://us-central1-steve-finder.cloudfunctions.net/initiateSOSCall',
+      );
+
+      final response = await http
+          .post(
+            cloudFunctionUrl,
+            headers: {
+              'Authorization': 'Bearer $idToken',
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({
+              'data': {
+                'userId': user.uid,
+                'contactPhoneNumber': contactPhone,
+                'contactName': contactName,
+                'latitude': latitude,
+                'longitude': longitude,
+              },
+            }),
+          )
+          .timeout(const Duration(seconds: 30));
+
+      if (response.statusCode == 200 || response.statusCode == 201) {
+        final responseData = jsonDecode(response.body) as Map<String, dynamic>;
+        final resultData =
+            responseData['result'] as Map<String, dynamic>? ?? responseData;
+
+        Logger.info('SOS call initiated to $contactName ($contactPhone)');
+        return resultData;
+      } else {
+        throw Exception(
+          'Cloud Function error: ${response.statusCode} - ${response.body}',
+        );
+      }
+    } catch (e) {
+      final appError = ErrorHandler.categorizeError(e, context: 'sos_call');
+      Logger.error('Error initiating SOS call: ${appError.userMessage}', e);
       rethrow;
     }
   }
@@ -4520,7 +4657,7 @@ class _HomeScreenState extends State<HomeScreen> {
           style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
         ),
         content: const Text(
-          'Are you sure you want to send emergency alert to all contacts with your current location?',
+          'Are you sure you want to send emergency alert and calls to all contacts with your current location?',
           style: TextStyle(color: Colors.white70),
         ),
         actions: [
@@ -4534,32 +4671,72 @@ class _HomeScreenState extends State<HomeScreen> {
           GestureDetector(
             onTap: () async {
               Navigator.pop(dialogContext);
-              // Get current location and send SOS
-              final position = await LocationService().getCurrentLocation();
-              if (position != null) {
-                final contactsCount = trackedContacts.length;
 
-                // Send SOS alert to Firebase
-                await FirebaseService().sendSOSAlert(
-                  position.latitude,
-                  position.longitude,
-                );
-
-                // Show local notification
-                await LocalNotificationHandler().showSOSAlertNotification(
-                  'Multiple Contacts',
-                  contactsCount,
-                  title: 'Emergency SOS Alert',
-                  body:
-                      'Alert sent to $contactsCount contacts with your location',
-                );
-              }
+              // Show loading state
               if (mounted) {
                 DialogUtil.showSnackbar(
                   context,
-                  'Emergency alert sent to all contacts!',
+                  'Initiating emergency SOS...',
                   isError: false,
                 );
+              }
+
+              try {
+                // Get current location
+                final position = await LocationService().getCurrentLocation();
+                if (position != null) {
+                  // Initiate SOS calls to all emergency contacts via Cloud Function
+                  final result = await FirebaseService()
+                      .sendSOSCallsToAllContacts(
+                        position.latitude,
+                        position.longitude,
+                      );
+
+                  final contactsNotified = result['successCount'] ?? 0;
+                  final totalContacts = result['totalContacts'] ?? 0;
+
+                  // Show local notification
+                  await LocalNotificationHandler().showSOSAlertNotification(
+                    'Emergency SOS Active',
+                    contactsNotified,
+                    title: 'SOS Alert Sent',
+                    body:
+                        'Emergency calls initiated to $contactsNotified of $totalContacts contacts',
+                  );
+
+                  if (mounted) {
+                    if (contactsNotified > 0) {
+                      DialogUtil.showSnackbar(
+                        context,
+                        '🚨 SOS ACTIVE: Emergency calls sent to $contactsNotified contact${contactsNotified > 1 ? 's' : ''}',
+                        isError: false,
+                      );
+                    } else {
+                      DialogUtil.showSnackbar(
+                        context,
+                        '⚠️ No emergency contacts configured',
+                        isError: true,
+                      );
+                    }
+                  }
+                } else {
+                  if (mounted) {
+                    DialogUtil.showSnackbar(
+                      context,
+                      'Unable to get current location',
+                      isError: true,
+                    );
+                  }
+                }
+              } catch (e) {
+                Logger.error('SOS error: $e', e);
+                if (mounted) {
+                  DialogUtil.showSnackbar(
+                    context,
+                    'Error sending SOS: ${e.toString()}',
+                    isError: true,
+                  );
+                }
               }
             },
             child: Container(
