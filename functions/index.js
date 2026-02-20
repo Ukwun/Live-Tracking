@@ -77,40 +77,42 @@ exports.getTwilioToken = functions.https.onCall(async (data, context) => {
  * Initiate SOS call to a single emergency contact
  * This function makes a programmatic call using Twilio
  */
-exports.initiateSOSCall = functions.https.onCall(async (data, context) => {
-  try {
-    if (!context.auth) {
-      throw new functions.https.HttpsError(
-        'unauthenticated',
-        'User must be authenticated'
-      );
-    }
+exports.initiateSOSCall = functions.https.onRequest(async (req, res) => {
+  // Set CORS headers
+  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  
+  // Handle preflight requests
+  if (req.method === 'OPTIONS') {
+    return res.status(204).send('');
+  }
 
-    const { userId, contactPhoneNumber, contactName } = data;
+  try {
+    // Parse request body
+    const { data } = req.body;
+    const { userId, contactPhoneNumber, contactName, latitude, longitude } = data || {};
 
     // Validate inputs
-    if (!contactPhoneNumber || !contactName) {
-      throw new functions.https.HttpsError(
-        'invalid-argument',
-        'contactPhoneNumber and contactName are required'
-      );
+    if (!userId || !contactPhoneNumber || !contactName) {
+      return res.status(400).json({
+        success: false,
+        message: 'userId, contactPhoneNumber, and contactName are required',
+      });
     }
 
     // Get user details from Firestore
     const userDoc = await admin.firestore().collection('users').doc(userId).get();
-    const userData = userDoc.data();
-
-    if (!userData) {
-      throw new functions.https.HttpsError('not-found', 'User not found');
-    }
+    const userData = userDoc.exists ? userDoc.data() : {};
+    const userName = userData?.fullName || userData?.displayName || userData?.email || 'Steve Finder User';
 
     // Make the call using Twilio
     try {
       const call = await twilioClient.calls.create({
-        url: `${process.env.TWILIO_TWIML_URL}?userName=${encodeURIComponent(userData.fullName || userData.email)}&sosType=emergency`,
-        to: contactPhoneNumber, // Number to call (emergency contact)
-        from: TWILIO_PHONE_NUMBER, // Your Twilio number
-        statusCallback: `${process.env.CLOUD_FUNCTION_URL}/sosCallStatus`,
+        url: `https://us-central1-steve-finder.cloudfunctions.net/handleIncomingSOSCall?userName=${encodeURIComponent(userName)}&sosType=emergency`,
+        to: contactPhoneNumber,
+        from: TWILIO_PHONE_NUMBER,
+        statusCallback: `https://us-central1-steve-finder.cloudfunctions.net/sosCallStatus`,
         statusCallbackEvent: ['initiated', 'answered', 'completed'],
         timeout: 30,
       });
@@ -126,25 +128,30 @@ exports.initiateSOSCall = functions.https.onCall(async (data, context) => {
           recipientPhone: contactPhoneNumber,
           recipientName: contactName,
           callSid: call.sid,
+          latitude: latitude || null,
+          longitude: longitude || null,
           timestamp: admin.firestore.FieldValue.serverTimestamp(),
           status: 'initiated',
         });
 
-      return {
+      return res.json({
         success: true,
         callSid: call.sid,
         message: `Calling ${contactName}...`,
-      };
+      });
     } catch (twilioError) {
       console.error('Twilio call error:', twilioError);
-      throw new functions.https.HttpsError(
-        'internal',
-        `Failed to initiate call: ${twilioError.message}`
-      );
+      return res.status(500).json({
+        success: false,
+        message: `Failed to initiate call: ${twilioError.message}`,
+      });
     }
   } catch (error) {
     console.error('Error in initiateSOSCall:', error);
-    throw new functions.https.HttpsError('internal', error.message);
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
   }
 });
 
@@ -152,50 +159,76 @@ exports.initiateSOSCall = functions.https.onCall(async (data, context) => {
  * Initiate SOS calls to ALL emergency contacts
  * Batch process multiple calls
  */
-exports.initiateSOSCallToAll = functions.https.onCall(async (data, context) => {
+exports.initiateSOSCallToAll = functions.https.onRequest(async (req, res) => {
+  // Set CORS headers
+  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  
+  // Handle preflight requests
+  if (req.method === 'OPTIONS') {
+    return res.status(204).send('');
+  }
+
   try {
-    if (!context.auth) {
-      throw new functions.https.HttpsError(
-        'unauthenticated',
-        'User must be authenticated'
-      );
+    // Parse request body
+    const { data } = req.body;
+    const { userId, latitude, longitude, emergencyContacts } = data || {};
+
+    // Validate inputs
+    if (!userId) {
+      return res.status(400).json({
+        success: false,
+        message: 'userId is required',
+      });
     }
 
-    const userId = data.userId;
+    const actualUserId = userId;
 
-    // Get user details
+    // Get user details (safely handle if document doesn't exist)
     const userDoc = await admin.firestore().collection('users').doc(userId).get();
-    const userData = userDoc.data();
+    const userData = userDoc.exists ? userDoc.data() : {};
+    const userName = userData?.fullName || userData?.displayName || userData?.email || 'Steve Finder User';
 
-    // Get all emergency contacts
-    const contactsSnapshot = await admin.firestore()
-      .collection('users')
-      .doc(userId)
-      .collection('emergencyContacts')
-      .get();
+    // Use emergency contacts from request body, or fallback to Firestore query
+    let contacts = emergencyContacts || [];
+    
+    if (!contacts || contacts.length === 0) {
+      // Fallback: Get all emergency contacts from Firestore if not provided in request
+      const contactsSnapshot = await admin.firestore()
+        .collection('users')
+        .doc(userId)
+        .collection('emergencyContacts')
+        .get();
 
-    if (contactsSnapshot.empty) {
-      return {
+      contacts = contactsSnapshot.docs.map(doc => ({
+        id: doc.id,
+        name: doc.data().name || 'Unknown',
+        phone: doc.data().phone || '',
+      }));
+    }
+
+    if (!contacts || contacts.length === 0) {
+      return res.json({
         success: false,
         successCount: 0,
+        totalContacts: 0,
         message: 'No emergency contacts found',
-      };
+      });
     }
 
     let successCount = 0;
     const callPromises = [];
 
     // Initiate calls to all contacts in parallel
-    contactsSnapshot.docs.forEach((doc) => {
-      const contact = doc.data();
-
+    contacts.forEach((contact) => {
       if (contact.phone) {
         const callPromise = twilioClient.calls
           .create({
-            url: `${process.env.TWILIO_TWIML_URL}?userName=${encodeURIComponent(userData.fullName || userData.email)}&sosType=emergency`,
+            url: `https://us-central1-steve-finder.cloudfunctions.net/handleIncomingSOSCall?userName=${encodeURIComponent(userName)}&sosType=emergency`,
             to: contact.phone,
             from: TWILIO_PHONE_NUMBER,
-            statusCallback: `${process.env.CLOUD_FUNCTION_URL}/sosCallStatus`,
+            statusCallback: `https://us-central1-steve-finder.cloudfunctions.net/sosCallStatus`,
             statusCallbackEvent: ['initiated', 'answered', 'completed'],
             timeout: 30,
           })
@@ -205,11 +238,13 @@ exports.initiateSOSCallToAll = functions.https.onCall(async (data, context) => {
 
             // Record in Firestore
             admin.firestore().collection('sosAlerts').add({
-              userId: userId,
+              userId: actualUserId,
               type: 'voice_call',
               recipientPhone: contact.phone,
               recipientName: contact.name,
               callSid: call.sid,
+              latitude: latitude || null,
+              longitude: longitude || null,
               timestamp: admin.firestore.FieldValue.serverTimestamp(),
               status: 'initiated',
             });
@@ -228,16 +263,19 @@ exports.initiateSOSCallToAll = functions.https.onCall(async (data, context) => {
     // Wait for all calls to initiate
     const results = await Promise.all(callPromises);
 
-    return {
+    return res.json({
       success: successCount > 0,
       successCount: successCount,
-      totalContacts: contactsSnapshot.size,
+      totalContacts: contacts.length,
       results: results,
-      message: `Emergency calls initiated to ${successCount} of ${contactsSnapshot.size} contacts`,
-    };
+      message: `Emergency calls initiated to ${successCount} of ${contacts.length} contacts`,
+    });
   } catch (error) {
     console.error('Error in initiateSOSCallToAll:', error);
-    throw new functions.https.HttpsError('internal', error.message);
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
   }
 });
 

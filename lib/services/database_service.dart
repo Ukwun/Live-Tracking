@@ -38,11 +38,12 @@ class DatabaseService {
     try {
       final userId = _auth.getCurrentUserId();
       if (userId != null) {
-        await _firestore.collection('users').doc(userId).update({
+        // Use set with merge to create document if it doesn't exist
+        await _firestore.collection('users').doc(userId).set({
           'latitude': latitude,
           'longitude': longitude,
           'lastLocationUpdate': FieldValue.serverTimestamp(),
-        });
+        }, SetOptions(merge: true));
       }
     } catch (e) {
       debugPrint('Error updating location: $e');

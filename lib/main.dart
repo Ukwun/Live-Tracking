@@ -10,7 +10,9 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:http/http.dart' as http;
+import 'package:url_launcher/url_launcher.dart' as url_launcher;
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'constants/app_constants.dart';
 import 'utils/validators.dart';
 import 'utils/logger.dart';
@@ -430,11 +432,12 @@ class FirebaseService {
     try {
       final user = _auth.currentUser;
       if (user != null) {
-        await _firestore.collection('users').doc(user.uid).update({
+        // Use set with merge to create document if it doesn't exist
+        await _firestore.collection('users').doc(user.uid).set({
           'latitude': latitude,
           'longitude': longitude,
           'lastLocationUpdate': FieldValue.serverTimestamp(),
-        });
+        }, SetOptions(merge: true));
       }
     } catch (e) {
       Logger.error('Error updating location', e);
@@ -527,6 +530,7 @@ class FirebaseService {
   Future<Map<String, dynamic>> sendSOSCallsToAllContacts(
     double latitude,
     double longitude,
+    List<TrackedContact>? contacts,
   ) async {
     try {
       final user = _auth.currentUser;
@@ -534,15 +538,14 @@ class FirebaseService {
         throw Exception('User not authenticated');
       }
 
-      // Get emergency contacts
-      final contactsSnapshot = await _firestore
-          .collection('users')
-          .doc(user.uid)
-          .collection('emergencyContacts')
-          .get();
+      // Use provided contacts, always include at least the mock contacts
+      final emergencyContacts = contacts != null && contacts.isNotEmpty
+          ? contacts
+          : [];
 
-      if (contactsSnapshot.docs.isEmpty) {
-        Logger.warning('No emergency contacts found for SOS call');
+      // If no contacts provided, contacts list will be empty which is correct
+      if (emergencyContacts.isEmpty) {
+        Logger.warning('No emergency contacts available for SOS call');
         return {
           'success': false,
           'message': 'No emergency contacts configured',
@@ -552,6 +555,17 @@ class FirebaseService {
 
       // Get ID token for authentication
       final idToken = await user.getIdToken();
+
+      // Build emergency contacts list for Cloud Function
+      final contactsList = emergencyContacts
+          .map(
+            (contact) => {
+              'name': contact.name,
+              'phone': contact.phone,
+              'id': contact.id,
+            },
+          )
+          .toList();
 
       // Call Cloud Function via HTTP
       final cloudFunctionUrl = Uri.parse(
@@ -570,6 +584,7 @@ class FirebaseService {
                 'userId': user.uid,
                 'latitude': latitude,
                 'longitude': longitude,
+                'emergencyContacts': contactsList,
               },
             }),
           )
@@ -1215,7 +1230,134 @@ class SteveFinder extends StatelessWidget {
       theme: ThemeData.dark().copyWith(
         scaffoldBackgroundColor: const Color.fromARGB(255, 18, 32, 47),
       ),
-      home: const IntroScreen(),
+      home: const AppInitializationScreen(),
+    );
+  }
+}
+
+// ============== APP INITIALIZATION SCREEN ==============
+// Checks if user has seen intro and if they're already logged in
+class AppInitializationScreen extends StatefulWidget {
+  const AppInitializationScreen({super.key});
+
+  @override
+  State<AppInitializationScreen> createState() =>
+      _AppInitializationScreenState();
+}
+
+class _AppInitializationScreenState extends State<AppInitializationScreen>
+    with WidgetsBindingObserver {
+  late Future<Widget> _nextScreen;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _nextScreen = _determineNextScreen();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  Future<Widget> _determineNextScreen() async {
+    // Add delay for splash screen visibility
+    await Future.delayed(const Duration(milliseconds: 800));
+
+    // Check if user is already logged in
+    final currentUser = FirebaseAuth.instance.currentUser;
+    if (currentUser != null) {
+      return const HomeScreen();
+    }
+
+    // Check if user has already seen the intro
+    final prefs = await SharedPreferences.getInstance();
+    final hasSeenIntro = prefs.getBool('hasSeenIntro') ?? false;
+
+    if (hasSeenIntro) {
+      return const AuthScreen();
+    } else {
+      return const IntroScreen();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<Widget>(
+      future: _nextScreen,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.done &&
+            snapshot.hasData) {
+          return snapshot.data!;
+        } else {
+          return _buildSplashScreen();
+        }
+      },
+    );
+  }
+
+  Widget _buildSplashScreen() {
+    return Scaffold(
+      body: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xFFD32F2F), Color(0xFF430A0A)],
+          ),
+        ),
+        child: Center(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              ScaleTransition(
+                scale: Tween<double>(begin: 0.5, end: 1.0).animate(
+                  CurvedAnimation(
+                    parent: AlwaysStoppedAnimation(0.8),
+                    curve: Curves.elasticOut,
+                  ),
+                ),
+                child: const Icon(
+                  Icons.location_on,
+                  size: 80,
+                  color: Colors.white,
+                ),
+              ),
+              const SizedBox(height: 20),
+              FadeTransition(
+                opacity: Tween<double>(begin: 0.0, end: 1.0).animate(
+                  CurvedAnimation(
+                    parent: AlwaysStoppedAnimation(0.5),
+                    curve: Curves.easeIn,
+                  ),
+                ),
+                child: const Text(
+                  'Steve Finder',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 32,
+                    fontWeight: FontWeight.bold,
+                    fontFamily: 'Jolly Lodger',
+                  ),
+                ),
+              ),
+              const SizedBox(height: 30),
+              SizedBox(
+                width: 50,
+                height: 50,
+                child: CircularProgressIndicator(
+                  valueColor: AlwaysStoppedAnimation<Color>(
+                    Colors.white.withOpacity(0.7),
+                  ),
+                  strokeWidth: 3,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
@@ -1227,28 +1369,94 @@ class IntroScreen extends StatefulWidget {
   State<IntroScreen> createState() => _IntroScreenState();
 }
 
-class _IntroScreenState extends State<IntroScreen> {
+class _IntroScreenState extends State<IntroScreen>
+    with SingleTickerProviderStateMixin {
+  late AnimationController _fadeController;
+
   @override
   void initState() {
     super.initState();
+    _fadeController = AnimationController(
+      duration: const Duration(milliseconds: 800),
+      vsync: this,
+    );
+    _fadeController.forward();
+
     // Navigate to Intro2Screen after 9 seconds
     Future.delayed(Duration(seconds: AppConstants.introScreenDuration), () {
       if (mounted) {
-        Navigator.of(context).pushReplacement(
-          MaterialPageRoute(builder: (context) => const Intro2Screen()),
-        );
+        _navigateWithAnimation(const Intro2Screen());
       }
     });
   }
 
   @override
+  void dispose() {
+    _fadeController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _navigateWithAnimation(Widget screen) async {
+    await _fadeController.reverse();
+    if (mounted) {
+      Navigator.of(context).pushReplacement(
+        PageRouteBuilder(
+          pageBuilder: (context, animation, secondaryAnimation) => screen,
+          transitionsBuilder: (context, animation, secondaryAnimation, child) {
+            return FadeTransition(opacity: animation, child: child);
+          },
+          transitionDuration: const Duration(milliseconds: 500),
+        ),
+      );
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return Scaffold(body: ListView(children: const [Intro()]));
+    return FadeTransition(
+      opacity: Tween<double>(begin: 0.0, end: 1.0).animate(_fadeController),
+      child: Scaffold(body: ListView(children: const [Intro()])),
+    );
   }
 }
 
-class Intro extends StatelessWidget {
+class Intro extends StatefulWidget {
   const Intro({super.key});
+
+  @override
+  State<Intro> createState() => _IntroState();
+}
+
+class _IntroState extends State<Intro> with SingleTickerProviderStateMixin {
+  late AnimationController _animationController;
+  late Animation<double> _fadeAnimation;
+  late Animation<Offset> _slideAnimation;
+
+  @override
+  void initState() {
+    super.initState();
+    _animationController = AnimationController(
+      duration: const Duration(milliseconds: 1200),
+      vsync: this,
+    );
+
+    _fadeAnimation = Tween<double>(begin: 0.0, end: 1.0).animate(
+      CurvedAnimation(parent: _animationController, curve: Curves.easeIn),
+    );
+
+    _slideAnimation =
+        Tween<Offset>(begin: const Offset(0, 0.3), end: Offset.zero).animate(
+          CurvedAnimation(parent: _animationController, curve: Curves.easeOut),
+        );
+
+    _animationController.forward();
+  }
+
+  @override
+  void dispose() {
+    _animationController.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1277,16 +1485,24 @@ class Intro extends StatelessWidget {
                   ),
                   child: Stack(
                     children: [
-                      Positioned(
-                        left: -1,
-                        top: 161,
-                        child: Container(
-                          width: 404,
-                          height: 404,
-                          decoration: const BoxDecoration(
-                            image: DecorationImage(
-                              image: AssetImage('assets/images/sf6.png'),
-                              fit: BoxFit.contain,
+                      ScaleTransition(
+                        scale: Tween<double>(begin: 0.8, end: 1.0).animate(
+                          CurvedAnimation(
+                            parent: _animationController,
+                            curve: Curves.easeOut,
+                          ),
+                        ),
+                        child: Positioned(
+                          left: -1,
+                          top: 161,
+                          child: Container(
+                            width: 404,
+                            height: 404,
+                            decoration: const BoxDecoration(
+                              image: DecorationImage(
+                                image: AssetImage('assets/images/sf6_1.png'),
+                                fit: BoxFit.contain,
+                              ),
                             ),
                           ),
                         ),
@@ -1295,44 +1511,50 @@ class Intro extends StatelessWidget {
                   ),
                 ),
               ),
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 100,
-                child: Center(
-                  child: Text.rich(
-                    TextSpan(
-                      children: [
-                        const TextSpan(
-                          text: 'Know where they are. \nGet help',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 32,
-                            fontFamily: 'Jolly Lodger',
-                            fontWeight: FontWeight.w400,
-                          ),
+              SlideTransition(
+                position: _slideAnimation,
+                child: FadeTransition(
+                  opacity: _fadeAnimation,
+                  child: Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 100,
+                    child: Center(
+                      child: Text.rich(
+                        TextSpan(
+                          children: [
+                            const TextSpan(
+                              text: 'Know where they are. \nGet help',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 32,
+                                fontFamily: 'Jolly Lodger',
+                                fontWeight: FontWeight.w400,
+                              ),
+                            ),
+                            const TextSpan(
+                              text: ' instantly',
+                              style: TextStyle(
+                                color: Color(0xFFFF2E9E),
+                                fontSize: 32,
+                                fontFamily: 'Jolly Lodger',
+                                fontWeight: FontWeight.w400,
+                              ),
+                            ),
+                            const TextSpan(
+                              text: '.',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 32,
+                                fontFamily: 'Jolly Lodger',
+                                fontWeight: FontWeight.w400,
+                              ),
+                            ),
+                          ],
                         ),
-                        const TextSpan(
-                          text: ' instantly',
-                          style: TextStyle(
-                            color: Color(0xFFFF2E9E),
-                            fontSize: 32,
-                            fontFamily: 'Jolly Lodger',
-                            fontWeight: FontWeight.w400,
-                          ),
-                        ),
-                        const TextSpan(
-                          text: '.',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 32,
-                            fontFamily: 'Jolly Lodger',
-                            fontWeight: FontWeight.w400,
-                          ),
-                        ),
-                      ],
+                        textAlign: TextAlign.center,
+                      ),
                     ),
-                    textAlign: TextAlign.center,
                   ),
                 ),
               ),
@@ -1369,7 +1591,7 @@ class _Intro2ScreenState extends State<Intro2Screen> {
         _currentPage = (_currentPage + 1) % 3; // Loop through 3 screens
         _pageController.animateToPage(
           _currentPage,
-          duration: const Duration(milliseconds: 500),
+          duration: const Duration(milliseconds: 800),
           curve: Curves.easeInOut,
         );
         _startAutoScroll(); // Schedule next auto-scroll
@@ -1383,6 +1605,34 @@ class _Intro2ScreenState extends State<Intro2Screen> {
     super.dispose();
   }
 
+  Future<void> _navigateToAuth() async {
+    // Mark intro as seen before navigating
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('hasSeenIntro', true);
+
+    if (mounted) {
+      Navigator.of(context).pushReplacement(
+        PageRouteBuilder(
+          pageBuilder: (context, animation, secondaryAnimation) =>
+              const AuthScreen(),
+          transitionsBuilder: (context, animation, secondaryAnimation, child) {
+            return SlideTransition(
+              position:
+                  Tween<Offset>(
+                    begin: const Offset(1, 0),
+                    end: Offset.zero,
+                  ).animate(
+                    CurvedAnimation(parent: animation, curve: Curves.easeInOut),
+                  ),
+              child: FadeTransition(opacity: animation, child: child),
+            );
+          },
+          transitionDuration: const Duration(milliseconds: 600),
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -1394,53 +1644,66 @@ class _Intro2ScreenState extends State<Intro2Screen> {
           });
         },
         children: [
-          Intro2(
-            onPressed: () {
-              Navigator.of(context).pushReplacement(
-                MaterialPageRoute(builder: (context) => const AuthScreen()),
-              );
-            },
-          ),
-          Intro3(
-            onPressed: () {
-              Navigator.of(context).pushReplacement(
-                MaterialPageRoute(builder: (context) => const AuthScreen()),
-              );
-            },
-          ),
-          Intro4(
-            onPressed: () {
-              Navigator.of(context).pushReplacement(
-                MaterialPageRoute(builder: (context) => const AuthScreen()),
-              );
-            },
-          ),
+          Intro2(onPressed: _navigateToAuth),
+          Intro3(onPressed: _navigateToAuth),
+          Intro4(onPressed: _navigateToAuth),
         ],
       ),
     );
   }
 }
 
-class Intro2 extends StatelessWidget {
+class Intro2 extends StatefulWidget {
   final VoidCallback? onPressed;
   const Intro2({super.key, this.onPressed});
+
+  @override
+  State<Intro2> createState() => _Intro2State();
+}
+
+class _Intro2State extends State<Intro2> with SingleTickerProviderStateMixin {
+  late AnimationController _animationController;
+
+  @override
+  void initState() {
+    super.initState();
+    _animationController = AnimationController(
+      duration: const Duration(milliseconds: 1000),
+      vsync: this,
+    );
+    _animationController.forward();
+  }
+
+  @override
+  void dispose() {
+    _animationController.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       body: Stack(
         children: [
-          // Background image
-          Positioned(
-            left: -68,
-            top: 0,
-            child: Container(
-              width: 634,
-              height: 634,
-              decoration: const BoxDecoration(
-                image: DecorationImage(
-                  image: AssetImage('assets/images/intro2_loved_one.jpg'),
-                  fit: BoxFit.cover,
+          // Background image with fade-in
+          FadeTransition(
+            opacity: Tween<double>(begin: 0.3, end: 1.0).animate(
+              CurvedAnimation(
+                parent: _animationController,
+                curve: Curves.easeIn,
+              ),
+            ),
+            child: Positioned(
+              left: -68,
+              top: 0,
+              child: Container(
+                width: 634,
+                height: 634,
+                decoration: const BoxDecoration(
+                  image: DecorationImage(
+                    image: AssetImage('assets/images/intro2_loved_one.jpg'),
+                    fit: BoxFit.cover,
+                  ),
                 ),
               ),
             ),
@@ -1466,7 +1729,7 @@ class Intro2 extends StatelessWidget {
               ),
             ),
           ),
-          // Content centered
+          // Content with slide and fade animation
           Positioned.fill(
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
@@ -1474,131 +1737,144 @@ class Intro2 extends StatelessWidget {
                 Expanded(flex: 2, child: Container()),
                 Expanded(
                   flex: 3,
-                  child: SingleChildScrollView(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 30),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Text.rich(
-                            TextSpan(
-                              children: [
-                                const TextSpan(
-                                  text: 'Someone you love is\non the ',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 32,
-                                    fontFamily: 'Jolly Lodger',
-                                    fontWeight: FontWeight.w400,
-                                  ),
-                                ),
-                                const TextSpan(
-                                  text: 'road',
-                                  style: TextStyle(
-                                    color: Color(0xFFD32F2F),
-                                    fontSize: 32,
-                                    fontFamily: 'Jolly Lodger',
-                                    fontWeight: FontWeight.w400,
-                                  ),
-                                ),
-                                const TextSpan(
-                                  text: ' right now.',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 32,
-                                    fontFamily: 'Jolly Lodger',
-                                    fontWeight: FontWeight.w400,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            textAlign: TextAlign.center,
+                  child: SlideTransition(
+                    position:
+                        Tween<Offset>(
+                          begin: const Offset(0, 0.3),
+                          end: Offset.zero,
+                        ).animate(
+                          CurvedAnimation(
+                            parent: _animationController,
+                            curve: Curves.easeOut,
                           ),
-                          const SizedBox(height: 50),
-                          // Indicator dots
-                          Row(
+                        ),
+                    child: FadeTransition(
+                      opacity: Tween<double>(begin: 0.0, end: 1.0).animate(
+                        CurvedAnimation(
+                          parent: _animationController,
+                          curve: Curves.easeIn,
+                        ),
+                      ),
+                      child: SingleChildScrollView(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 30),
+                          child: Column(
                             mainAxisAlignment: MainAxisAlignment.center,
                             children: [
-                              Container(
-                                width: 31,
-                                height: 8,
-                                decoration: ShapeDecoration(
-                                  color: const Color(0xFFD32F2F),
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
+                              Text.rich(
+                                TextSpan(
+                                  children: [
+                                    const TextSpan(
+                                      text: 'Someone you love is\non the ',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 32,
+                                        fontFamily: 'Jolly Lodger',
+                                        fontWeight: FontWeight.w400,
+                                      ),
+                                    ),
+                                    const TextSpan(
+                                      text: 'road',
+                                      style: TextStyle(
+                                        color: Color(0xFFD32F2F),
+                                        fontSize: 32,
+                                        fontFamily: 'Jolly Lodger',
+                                        fontWeight: FontWeight.w400,
+                                      ),
+                                    ),
+                                    const TextSpan(
+                                      text: ' right now.',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 32,
+                                        fontFamily: 'Jolly Lodger',
+                                        fontWeight: FontWeight.w400,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                textAlign: TextAlign.center,
+                              ),
+                              const SizedBox(height: 50),
+                              // Animated indicator dots
+                              ScaleTransition(
+                                scale: Tween<double>(begin: 0.5, end: 1.0)
+                                    .animate(
+                                      CurvedAnimation(
+                                        parent: _animationController,
+                                        curve: const Interval(
+                                          0.3,
+                                          1.0,
+                                          curve: Curves.elasticOut,
+                                        ),
+                                      ),
+                                    ),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Container(
+                                      width: 31,
+                                      height: 8,
+                                      decoration: ShapeDecoration(
+                                        color: const Color(0xFFD32F2F),
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius: BorderRadius.circular(
+                                            10,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Container(
+                                      width: 8,
+                                      height: 8,
+                                      decoration: ShapeDecoration(
+                                        color: Colors.white,
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius: BorderRadius.circular(
+                                            10,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Container(
+                                      width: 8,
+                                      height: 8,
+                                      decoration: ShapeDecoration(
+                                        color: Colors.white,
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius: BorderRadius.circular(
+                                            10,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                              const SizedBox(width: 10),
-                              Container(
-                                width: 8,
-                                height: 8,
-                                decoration: ShapeDecoration(
-                                  color: Colors.white,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 10),
-                              Container(
-                                width: 8,
-                                height: 8,
-                                decoration: ShapeDecoration(
-                                  color: Colors.white,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
+                              const SizedBox(height: 40),
+                              // Animated Get Started button
+                              ScaleTransition(
+                                scale: Tween<double>(begin: 0.8, end: 1.0)
+                                    .animate(
+                                      CurvedAnimation(
+                                        parent: _animationController,
+                                        curve: const Interval(
+                                          0.5,
+                                          1.0,
+                                          curve: Curves.elasticOut,
+                                        ),
+                                      ),
+                                    ),
+                                child: _AnimatedButton(
+                                  onPressed: widget.onPressed,
+                                  label: 'Get Started',
                                 ),
                               ),
                             ],
                           ),
-                          const SizedBox(height: 40),
-                          // Get Started button
-                          GestureDetector(
-                            onTap: onPressed,
-                            child: Container(
-                              width: double.infinity,
-                              height: 60,
-                              decoration: ShapeDecoration(
-                                color: const Color(0xFF434040),
-                                shape: RoundedRectangleBorder(
-                                  side: const BorderSide(
-                                    width: 1,
-                                    color: Colors.white,
-                                  ),
-                                  borderRadius: BorderRadius.circular(35),
-                                ),
-                              ),
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  const Text(
-                                    'Get Started',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 18,
-                                      fontFamily: 'Inter',
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 15),
-                                  const Icon(
-                                    Icons.arrow_forward,
-                                    color: Colors.white,
-                                    size: 18,
-                                  ),
-                                  const SizedBox(width: 5),
-                                  const Icon(
-                                    Icons.arrow_forward,
-                                    color: Colors.white,
-                                    size: 18,
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
@@ -1613,26 +1889,176 @@ class Intro2 extends StatelessWidget {
   }
 }
 
-class Intro3 extends StatelessWidget {
+// ============== ANIMATED BUTTON WIDGET ==============
+class _AnimatedButton extends StatefulWidget {
+  final VoidCallback? onPressed;
+  final String label;
+
+  const _AnimatedButton({required this.onPressed, required this.label});
+
+  @override
+  State<_AnimatedButton> createState() => _AnimatedButtonState();
+}
+
+class _AnimatedButtonState extends State<_AnimatedButton>
+    with SingleTickerProviderStateMixin {
+  late AnimationController _controller;
+  late Animation<double> _scaleAnimation;
+  bool _isPressed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      duration: const Duration(milliseconds: 200),
+      vsync: this,
+    );
+    _scaleAnimation = Tween<double>(
+      begin: 1.0,
+      end: 0.95,
+    ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeInOut));
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTapDown: (_) {
+        _controller.forward();
+        setState(() => _isPressed = true);
+      },
+      onTapUp: (_) {
+        _controller.reverse();
+        setState(() => _isPressed = false);
+        Future.delayed(const Duration(milliseconds: 100), () {
+          widget.onPressed?.call();
+        });
+      },
+      onTapCancel: () {
+        _controller.reverse();
+        setState(() => _isPressed = false);
+      },
+      child: ScaleTransition(
+        scale: _scaleAnimation,
+        child: Container(
+          width: double.infinity,
+          height: 60,
+          decoration: ShapeDecoration(
+            color: _isPressed
+                ? const Color(0xFF535050)
+                : const Color(0xFF434040),
+            shape: RoundedRectangleBorder(
+              side: BorderSide(
+                width: 1,
+                color: Colors.white.withOpacity(_isPressed ? 0.8 : 1.0),
+              ),
+              borderRadius: BorderRadius.circular(35),
+            ),
+            shadows: [
+              if (_isPressed)
+                BoxShadow(
+                  color: const Color(0xFFD32F2F).withOpacity(0.3),
+                  blurRadius: 10,
+                  offset: const Offset(0, 4),
+                ),
+            ],
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Text(
+                widget.label,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 18,
+                  fontFamily: 'Inter',
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(width: 15),
+              SlideTransition(
+                position:
+                    Tween<Offset>(
+                      begin: Offset.zero,
+                      end: const Offset(0.1, 0),
+                    ).animate(
+                      CurvedAnimation(
+                        parent: _controller,
+                        curve: Curves.easeInOut,
+                      ),
+                    ),
+                child: const Icon(
+                  Icons.arrow_forward,
+                  color: Colors.white,
+                  size: 18,
+                ),
+              ),
+              const SizedBox(width: 5),
+              const Icon(Icons.arrow_forward, color: Colors.white, size: 18),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class Intro3 extends StatefulWidget {
   final VoidCallback? onPressed;
   const Intro3({super.key, this.onPressed});
+
+  @override
+  State<Intro3> createState() => _Intro3State();
+}
+
+class _Intro3State extends State<Intro3> with SingleTickerProviderStateMixin {
+  late AnimationController _animationController;
+
+  @override
+  void initState() {
+    super.initState();
+    _animationController = AnimationController(
+      duration: const Duration(milliseconds: 1000),
+      vsync: this,
+    );
+    _animationController.forward();
+  }
+
+  @override
+  void dispose() {
+    _animationController.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       body: Stack(
         children: [
-          // Background image
-          Positioned(
-            left: 0,
-            top: 0,
-            child: Container(
-              width: 402,
-              height: 634,
-              decoration: const BoxDecoration(
-                image: DecorationImage(
-                  image: AssetImage('assets/images/intro3_tracking.jpg'),
-                  fit: BoxFit.cover,
+          // Background image with fade-in
+          FadeTransition(
+            opacity: Tween<double>(begin: 0.4, end: 1.0).animate(
+              CurvedAnimation(
+                parent: _animationController,
+                curve: Curves.easeIn,
+              ),
+            ),
+            child: Positioned(
+              left: 0,
+              top: 0,
+              child: Container(
+                width: 402,
+                height: 634,
+                decoration: const BoxDecoration(
+                  image: DecorationImage(
+                    image: AssetImage('assets/images/intro3_tracking.jpg'),
+                    fit: BoxFit.cover,
+                  ),
                 ),
               ),
             ),
@@ -1657,167 +2083,169 @@ class Intro3 extends StatelessWidget {
               ),
             ),
           ),
-          Positioned(
-            left: 33,
-            top: 0,
-            child: SizedBox(
-              width: 336,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                mainAxisAlignment: MainAxisAlignment.start,
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  const SizedBox(height: 333),
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.only(top: 0),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        SizedBox(
-                          width: 336,
-                          child: Text.rich(
-                            TextSpan(
-                              children: [
-                                const TextSpan(
-                                  text: 'Seconds matter. \n',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 32,
-                                    fontFamily: 'Jolly Lodger',
-                                    fontWeight: FontWeight.w400,
-                                  ),
-                                ),
-                                const TextSpan(
-                                  text: 'Location',
-                                  style: TextStyle(
-                                    color: Color(0xFFD32F2F),
-                                    fontSize: 32,
-                                    fontFamily: 'Jolly Lodger',
-                                    fontWeight: FontWeight.w400,
-                                  ),
-                                ),
-                                const TextSpan(
-                                  text: ' saves',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 32,
-                                    fontFamily: 'Jolly Lodger',
-                                    fontWeight: FontWeight.w400,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            textAlign: TextAlign.center,
-                          ),
+          SlideTransition(
+            position:
+                Tween<Offset>(
+                  begin: const Offset(0, 0.4),
+                  end: Offset.zero,
+                ).animate(
+                  CurvedAnimation(
+                    parent: _animationController,
+                    curve: Curves.easeOut,
+                  ),
+                ),
+            child: Positioned(
+              left: 33,
+              top: 0,
+              child: SizedBox(
+                width: 336,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.start,
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    const SizedBox(height: 333),
+                    FadeTransition(
+                      opacity: Tween<double>(begin: 0.0, end: 1.0).animate(
+                        CurvedAnimation(
+                          parent: _animationController,
+                          curve: Curves.easeIn,
                         ),
-                        const SizedBox(height: 41),
-                        SizedBox(
-                          width: double.infinity,
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            mainAxisAlignment: MainAxisAlignment.start,
-                            crossAxisAlignment: CrossAxisAlignment.center,
-                            children: [
-                              Container(
-                                width: 31,
-                                height: 8,
-                                decoration: ShapeDecoration(
-                                  color: const Color(0xFFD32F2F),
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(height: 30),
-                              Container(
-                                width: 8,
-                                height: 8,
-                                decoration: ShapeDecoration(
-                                  color: Colors.white,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(height: 30),
-                              Container(
-                                width: 8,
-                                height: 8,
-                                decoration: ShapeDecoration(
-                                  color: Colors.white,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(height: 30),
-                              GestureDetector(
-                                onTap: onPressed,
-                                child: Container(
-                                  width: double.infinity,
-                                  height: 78,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 20,
-                                    vertical: 14,
-                                  ),
-                                  decoration: ShapeDecoration(
-                                    color: const Color(0xFF434040),
-                                    shape: RoundedRectangleBorder(
-                                      side: const BorderSide(
-                                        width: 1,
+                      ),
+                      child: Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.only(top: 0),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            SizedBox(
+                              width: 336,
+                              child: Text.rich(
+                                TextSpan(
+                                  children: [
+                                    const TextSpan(
+                                      text: 'Seconds matter. \n',
+                                      style: TextStyle(
                                         color: Colors.white,
+                                        fontSize: 32,
+                                        fontFamily: 'Jolly Lodger',
+                                        fontWeight: FontWeight.w400,
                                       ),
-                                      borderRadius: BorderRadius.circular(35),
+                                    ),
+                                    const TextSpan(
+                                      text: 'Location',
+                                      style: TextStyle(
+                                        color: Color(0xFFD32F2F),
+                                        fontSize: 32,
+                                        fontFamily: 'Jolly Lodger',
+                                        fontWeight: FontWeight.w400,
+                                      ),
+                                    ),
+                                    const TextSpan(
+                                      text: ' saves',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 32,
+                                        fontFamily: 'Jolly Lodger',
+                                        fontWeight: FontWeight.w400,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                textAlign: TextAlign.center,
+                              ),
+                            ),
+                            const SizedBox(height: 41),
+                            SizedBox(
+                              width: double.infinity,
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                mainAxisAlignment: MainAxisAlignment.start,
+                                crossAxisAlignment: CrossAxisAlignment.center,
+                                children: [
+                                  // Animated dots
+                                  ScaleTransition(
+                                    scale: Tween<double>(begin: 0.5, end: 1.0)
+                                        .animate(
+                                          CurvedAnimation(
+                                            parent: _animationController,
+                                            curve: const Interval(
+                                              0.2,
+                                              1.0,
+                                              curve: Curves.elasticOut,
+                                            ),
+                                          ),
+                                        ),
+                                    child: Column(
+                                      children: [
+                                        Container(
+                                          width: 31,
+                                          height: 8,
+                                          decoration: ShapeDecoration(
+                                            color: const Color(0xFFD32F2F),
+                                            shape: RoundedRectangleBorder(
+                                              borderRadius:
+                                                  BorderRadius.circular(10),
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(height: 30),
+                                        Container(
+                                          width: 8,
+                                          height: 8,
+                                          decoration: ShapeDecoration(
+                                            color: Colors.white,
+                                            shape: RoundedRectangleBorder(
+                                              borderRadius:
+                                                  BorderRadius.circular(10),
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(height: 30),
+                                        Container(
+                                          width: 8,
+                                          height: 8,
+                                          decoration: ShapeDecoration(
+                                            color: Colors.white,
+                                            shape: RoundedRectangleBorder(
+                                              borderRadius:
+                                                  BorderRadius.circular(10),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    mainAxisAlignment: MainAxisAlignment.center,
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.center,
-                                    children: [
-                                      const Text(
-                                        'Get Started',
-                                        textAlign: TextAlign.center,
-                                        style: TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 20,
-                                          fontFamily: 'Inter',
-                                          fontWeight: FontWeight.w700,
+                                  const SizedBox(height: 30),
+                                  // Animated button
+                                  ScaleTransition(
+                                    scale: Tween<double>(begin: 0.8, end: 1.0)
+                                        .animate(
+                                          CurvedAnimation(
+                                            parent: _animationController,
+                                            curve: const Interval(
+                                              0.5,
+                                              1.0,
+                                              curve: Curves.elasticOut,
+                                            ),
+                                          ),
                                         ),
-                                      ),
-                                      const SizedBox(width: 15),
-                                      const Icon(
-                                        Icons.arrow_forward,
-                                        color: Colors.white,
-                                        size: 20,
-                                      ),
-                                      const SizedBox(width: 5),
-                                      const Icon(
-                                        Icons.arrow_forward,
-                                        color: Colors.white,
-                                        size: 20,
-                                      ),
-                                      const SizedBox(width: 5),
-                                      const Icon(
-                                        Icons.arrow_forward,
-                                        color: Colors.white,
-                                        size: 20,
-                                      ),
-                                    ],
+                                    child: _AnimatedButton(
+                                      onPressed: widget.onPressed,
+                                      label: 'Get Started',
+                                    ),
                                   ),
-                                ),
+                                ],
                               ),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
-                      ],
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -1827,7 +2255,270 @@ class Intro3 extends StatelessWidget {
   }
 }
 
-// ============== AUTH SCREEN =============
+class Intro4 extends StatefulWidget {
+  final VoidCallback? onPressed;
+  const Intro4({super.key, this.onPressed});
+
+  @override
+  State<Intro4> createState() => _Intro4State();
+}
+
+class _Intro4State extends State<Intro4> with SingleTickerProviderStateMixin {
+  late AnimationController _animationController;
+
+  @override
+  void initState() {
+    super.initState();
+    _animationController = AnimationController(
+      duration: const Duration(milliseconds: 1000),
+      vsync: this,
+    );
+    _animationController.forward();
+  }
+
+  @override
+  void dispose() {
+    _animationController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        Container(
+          width: 402,
+          height: 874,
+          clipBehavior: Clip.antiAlias,
+          decoration: const BoxDecoration(color: Colors.white),
+          child: Stack(
+            children: [
+              Positioned(
+                left: 0,
+                top: 0,
+                child: Container(
+                  width: 402,
+                  height: 874,
+                  clipBehavior: Clip.antiAlias,
+                  decoration: const BoxDecoration(),
+                ),
+              ),
+              // Background image with fade
+              FadeTransition(
+                opacity: Tween<double>(begin: 0.4, end: 1.0).animate(
+                  CurvedAnimation(
+                    parent: _animationController,
+                    curve: Curves.easeIn,
+                  ),
+                ),
+                child: Positioned(
+                  left: 0,
+                  top: 0,
+                  child: Container(
+                    width: 634,
+                    height: 634,
+                    decoration: const BoxDecoration(
+                      image: DecorationImage(
+                        image: AssetImage('assets/images/intro4_safety.jpg'),
+                        fit: BoxFit.cover,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 0,
+                top: 579,
+                child: Container(
+                  width: 402,
+                  height: 295,
+                  decoration: const BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment(0.50, -0.00),
+                      end: Alignment(0.50, 1.00),
+                      colors: [
+                        Color(0x660E0E13),
+                        Color(0xFF0B0A0F),
+                        Color(0xFF1B1B19),
+                        Colors.black,
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              SlideTransition(
+                position:
+                    Tween<Offset>(
+                      begin: const Offset(0, 0.4),
+                      end: Offset.zero,
+                    ).animate(
+                      CurvedAnimation(
+                        parent: _animationController,
+                        curve: Curves.easeOut,
+                      ),
+                    ),
+                child: Positioned(
+                  left: 33,
+                  top: 0,
+                  child: SizedBox(
+                    width: 336,
+                    child: FadeTransition(
+                      opacity: Tween<double>(begin: 0.0, end: 1.0).animate(
+                        CurvedAnimation(
+                          parent: _animationController,
+                          curve: Curves.easeIn,
+                        ),
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.start,
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          const SizedBox(height: 536),
+                          SizedBox(
+                            width: double.infinity,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              mainAxisAlignment: MainAxisAlignment.start,
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              children: [
+                                SizedBox(
+                                  width: 336,
+                                  child: Text.rich(
+                                    TextSpan(
+                                      children: [
+                                        const TextSpan(
+                                          text: 'You don\'t have to \nface ',
+                                          style: TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 32,
+                                            fontFamily: 'Jolly Lodger',
+                                            fontWeight: FontWeight.w400,
+                                          ),
+                                        ),
+                                        const TextSpan(
+                                          text: 'fear',
+                                          style: TextStyle(
+                                            color: Color(0xFFD32F2F),
+                                            fontSize: 32,
+                                            fontFamily: 'Jolly Lodger',
+                                            fontWeight: FontWeight.w400,
+                                          ),
+                                        ),
+                                        const TextSpan(
+                                          text: ' alone.',
+                                          style: TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 32,
+                                            fontFamily: 'Jolly Lodger',
+                                            fontWeight: FontWeight.w400,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    textAlign: TextAlign.center,
+                                  ),
+                                ),
+                                const SizedBox(height: 54),
+                                ScaleTransition(
+                                  scale: Tween<double>(begin: 0.5, end: 1.0)
+                                      .animate(
+                                        CurvedAnimation(
+                                          parent: _animationController,
+                                          curve: const Interval(
+                                            0.2,
+                                            1.0,
+                                            curve: Curves.elasticOut,
+                                          ),
+                                        ),
+                                      ),
+                                  child: SizedBox(
+                                    width: double.infinity,
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.start,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.center,
+                                      children: [
+                                        Container(
+                                          width: 31,
+                                          height: 8,
+                                          decoration: ShapeDecoration(
+                                            color: const Color(0xFFD32F2F),
+                                            shape: RoundedRectangleBorder(
+                                              borderRadius:
+                                                  BorderRadius.circular(10),
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(height: 31),
+                                        Container(
+                                          width: 8,
+                                          height: 8,
+                                          decoration: ShapeDecoration(
+                                            color: Colors.white,
+                                            shape: RoundedRectangleBorder(
+                                              borderRadius:
+                                                  BorderRadius.circular(10),
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(height: 31),
+                                        Container(
+                                          width: 8,
+                                          height: 8,
+                                          decoration: ShapeDecoration(
+                                            color: Colors.white,
+                                            shape: RoundedRectangleBorder(
+                                              borderRadius:
+                                                  BorderRadius.circular(10),
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(height: 31),
+                                        ScaleTransition(
+                                          scale:
+                                              Tween<double>(
+                                                begin: 0.8,
+                                                end: 1.0,
+                                              ).animate(
+                                                CurvedAnimation(
+                                                  parent: _animationController,
+                                                  curve: const Interval(
+                                                    0.5,
+                                                    1.0,
+                                                    curve: Curves.elasticOut,
+                                                  ),
+                                                ),
+                                              ),
+                                          child: _AnimatedButton(
+                                            onPressed: widget.onPressed,
+                                            label: 'Get Started',
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+// ============== AUTH SCREEN ==============
 class AuthScreen extends StatefulWidget {
   const AuthScreen({super.key});
 
@@ -2418,239 +3109,6 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     _fullNameController.dispose();
     _phoneController.dispose();
     super.dispose();
-  }
-}
-
-class Intro4 extends StatelessWidget {
-  final VoidCallback? onPressed;
-  const Intro4({super.key, this.onPressed});
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      children: [
-        Container(
-          width: 402,
-          height: 874,
-          clipBehavior: Clip.antiAlias,
-          decoration: const BoxDecoration(color: Colors.white),
-          child: Stack(
-            children: [
-              Positioned(
-                left: 0,
-                top: 0,
-                child: Container(
-                  width: 402,
-                  height: 874,
-                  clipBehavior: Clip.antiAlias,
-                  decoration: const BoxDecoration(),
-                ),
-              ),
-              Positioned(
-                left: 0,
-                top: 0,
-                child: Container(
-                  width: 634,
-                  height: 634,
-                  decoration: const BoxDecoration(
-                    image: DecorationImage(
-                      image: AssetImage('assets/images/intro4_safety.jpg'),
-                      fit: BoxFit.cover,
-                    ),
-                  ),
-                ),
-              ),
-              Positioned(
-                left: 0,
-                top: 579,
-                child: Container(
-                  width: 402,
-                  height: 295,
-                  decoration: const BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment(0.50, -0.00),
-                      end: Alignment(0.50, 1.00),
-                      colors: [
-                        Color(0x660E0E13),
-                        Color(0xFF0B0A0F),
-                        Color(0xFF1B1B19),
-                        Colors.black,
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              Positioned(
-                left: 33,
-                top: 0,
-                child: SizedBox(
-                  width: 336,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    mainAxisAlignment: MainAxisAlignment.start,
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      const SizedBox(height: 536),
-                      SizedBox(
-                        width: double.infinity,
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          mainAxisAlignment: MainAxisAlignment.start,
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: [
-                            SizedBox(
-                              width: 336,
-                              child: Text.rich(
-                                TextSpan(
-                                  children: [
-                                    const TextSpan(
-                                      text: 'You don\'t have to \nface ',
-                                      style: TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 32,
-                                        fontFamily: 'Jolly Lodger',
-                                        fontWeight: FontWeight.w400,
-                                      ),
-                                    ),
-                                    const TextSpan(
-                                      text: 'fear',
-                                      style: TextStyle(
-                                        color: Color(0xFFD32F2F),
-                                        fontSize: 32,
-                                        fontFamily: 'Jolly Lodger',
-                                        fontWeight: FontWeight.w400,
-                                      ),
-                                    ),
-                                    const TextSpan(
-                                      text: ' alone.',
-                                      style: TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 32,
-                                        fontFamily: 'Jolly Lodger',
-                                        fontWeight: FontWeight.w400,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                textAlign: TextAlign.center,
-                              ),
-                            ),
-                            const SizedBox(height: 54),
-                            SizedBox(
-                              width: double.infinity,
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                mainAxisAlignment: MainAxisAlignment.start,
-                                crossAxisAlignment: CrossAxisAlignment.center,
-                                children: [
-                                  Container(
-                                    width: 31,
-                                    height: 8,
-                                    decoration: ShapeDecoration(
-                                      color: const Color(0xFFD32F2F),
-                                      shape: RoundedRectangleBorder(
-                                        borderRadius: BorderRadius.circular(10),
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(height: 31),
-                                  Container(
-                                    width: 8,
-                                    height: 8,
-                                    decoration: ShapeDecoration(
-                                      color: Colors.white,
-                                      shape: RoundedRectangleBorder(
-                                        borderRadius: BorderRadius.circular(10),
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(height: 31),
-                                  Container(
-                                    width: 8,
-                                    height: 8,
-                                    decoration: ShapeDecoration(
-                                      color: Colors.white,
-                                      shape: RoundedRectangleBorder(
-                                        borderRadius: BorderRadius.circular(10),
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(height: 31),
-                                  GestureDetector(
-                                    onTap: onPressed,
-                                    child: Container(
-                                      width: double.infinity,
-                                      height: 78,
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 20,
-                                        vertical: 14,
-                                      ),
-                                      decoration: ShapeDecoration(
-                                        color: const Color(0xFF434040),
-                                        shape: RoundedRectangleBorder(
-                                          side: const BorderSide(
-                                            width: 1,
-                                            color: Colors.white,
-                                          ),
-                                          borderRadius: BorderRadius.circular(
-                                            35,
-                                          ),
-                                        ),
-                                      ),
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.center,
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.center,
-                                        children: [
-                                          const Text(
-                                            'Get Started',
-                                            textAlign: TextAlign.center,
-                                            style: TextStyle(
-                                              color: Colors.white,
-                                              fontSize: 20,
-                                              fontFamily: 'Inter',
-                                              fontWeight: FontWeight.w700,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 15),
-                                          const Icon(
-                                            Icons.arrow_forward,
-                                            color: Colors.white,
-                                            size: 20,
-                                          ),
-                                          const SizedBox(width: 5),
-                                          const Icon(
-                                            Icons.arrow_forward,
-                                            color: Colors.white,
-                                            size: 20,
-                                          ),
-                                          const SizedBox(width: 5),
-                                          const Icon(
-                                            Icons.arrow_forward,
-                                            color: Colors.white,
-                                            size: 20,
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
   }
 }
 
@@ -4104,6 +4562,7 @@ class _HomeScreenState extends State<HomeScreen> {
   GoogleMapController? _mapController;
   LatLng? _userLocation;
   Set<Marker> _markers = {};
+  final _firebaseService = FirebaseService();
 
   // Mock tracked contacts data
   List<TrackedContact> trackedContacts = [
@@ -4139,9 +4598,15 @@ class _HomeScreenState extends State<HomeScreen> {
     ),
   ];
 
+  // List to store all contacts (mock + emergency contacts)
+  // Start with mock contacts so SOS always has something
+  late List<TrackedContact> allContacts;
+
   @override
   void initState() {
     super.initState();
+    // Initialize all contacts with mock contacts immediately
+    allContacts = List.from(trackedContacts);
     _initializeMap();
     // Initialize local notifications with context for navigation
     Future.microtask(() {
@@ -4151,6 +4616,40 @@ class _HomeScreenState extends State<HomeScreen> {
       // Start continuous location updates to Firestore every 30 seconds
       // This automatically checks geofences every sync
       LocationService().startContinuousLocationUpdates();
+      // Load emergency contacts from Firestore
+      _loadEmergencyContacts();
+    });
+  }
+
+  // Load emergency contacts from Firestore and add them to the list
+  void _loadEmergencyContacts() {
+    _firebaseService.getEmergencyContacts().listen((snapshot) {
+      if (mounted) {
+        setState(() {
+          // Always start with mock contacts so SOS always has something
+          allContacts = List.from(trackedContacts);
+
+          // Add emergency contacts from Firestore
+          for (final contact in snapshot.docs) {
+            final name = contact['name'] ?? 'Unknown';
+            final phone = contact['phone'] ?? '';
+            final contactId = contact.id;
+
+            allContacts.add(
+              TrackedContact(
+                id: contactId,
+                name: name,
+                phone: phone,
+                latitude: 40.7128, // Default location
+                longitude: -74.0060,
+                lastUpdate: DateTime.now(),
+                status: 'Active',
+                distance: 'Contact',
+              ),
+            );
+          }
+        });
+      }
     });
   }
 
@@ -4175,7 +4674,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _createMarkers() {
     final markerSet = <Marker>{};
-    for (final contact in trackedContacts) {
+    // Use allContacts if available, otherwise use trackedContacts
+    final contactsToMap = allContacts.isNotEmpty
+        ? allContacts
+        : trackedContacts;
+    for (final contact in contactsToMap) {
       markerSet.add(
         Marker(
           markerId: MarkerId(contact.id),
@@ -4184,6 +4687,8 @@ class _HomeScreenState extends State<HomeScreen> {
           icon: BitmapDescriptor.defaultMarkerWithHue(
             contact.status == 'Moving'
                 ? BitmapDescriptor.hueRed
+                : contact.status == 'Active'
+                ? BitmapDescriptor.hueOrange
                 : BitmapDescriptor.hueGreen,
           ),
         ),
@@ -4342,13 +4847,13 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
               ),
-              // Tracked Contacts List
+              // Tracked Contacts List (including Emergency Contacts)
               Expanded(
                 child: ListView.builder(
                   padding: const EdgeInsets.symmetric(horizontal: 16),
-                  itemCount: trackedContacts.length,
+                  itemCount: allContacts.length,
                   itemBuilder: (context, index) {
-                    final contact = trackedContacts[index];
+                    final contact = allContacts[index];
                     return Padding(
                       padding: const EdgeInsets.only(bottom: 12.0),
                       child: GestureDetector(
@@ -4499,18 +5004,43 @@ class _HomeScreenState extends State<HomeScreen> {
                                   // Action buttons
                                   Row(
                                     children: [
+                                      // CALL button
                                       GestureDetector(
-                                        onTap: () {
-                                          // Call action
-                                          ScaffoldMessenger.of(
-                                            context,
-                                          ).showSnackBar(
-                                            SnackBar(
-                                              content: Text(
-                                                'Calling ${contact.name}...',
-                                              ),
-                                            ),
+                                        onTap: () async {
+                                          // Clean phone number - remove all non-digit characters except + and spaces
+                                          final cleanPhone = contact.phone
+                                              .replaceAll(
+                                                RegExp(r'[^\d+\s]'),
+                                                '',
+                                              )
+                                              .replaceAll(RegExp(r'\s+'), '');
+                                          final phoneUrl = Uri.parse(
+                                            'tel:$cleanPhone',
                                           );
+                                          try {
+                                            // Always try to launch, don't rely solely on canLaunchUrl
+                                            // as it's not always reliable on Android
+                                            await url_launcher.launchUrl(
+                                              phoneUrl,
+                                            );
+                                          } catch (e) {
+                                            if (mounted) {
+                                              Logger.error(
+                                                'Error calling ${contact.name}: $e',
+                                                e,
+                                              );
+                                              ScaffoldMessenger.of(
+                                                context,
+                                              ).showSnackBar(
+                                                SnackBar(
+                                                  content: Text(
+                                                    'Unable to call ${contact.name}. Please try again.',
+                                                  ),
+                                                  backgroundColor: Colors.red,
+                                                ),
+                                              );
+                                            }
+                                          }
                                         },
                                         child: Container(
                                           padding: const EdgeInsets.all(8),
@@ -4530,18 +5060,43 @@ class _HomeScreenState extends State<HomeScreen> {
                                         ),
                                       ),
                                       const SizedBox(width: 8),
+                                      // TEXT/SMS button
                                       GestureDetector(
-                                        onTap: () {
-                                          // Message action
-                                          ScaffoldMessenger.of(
-                                            context,
-                                          ).showSnackBar(
-                                            SnackBar(
-                                              content: Text(
-                                                'Opening SMS for ${contact.name}...',
-                                              ),
-                                            ),
+                                        onTap: () async {
+                                          // Clean phone number - remove all non-digit characters except + and spaces
+                                          final cleanPhone = contact.phone
+                                              .replaceAll(
+                                                RegExp(r'[^\d+\s]'),
+                                                '',
+                                              )
+                                              .replaceAll(RegExp(r'\s+'), '');
+                                          final smsUrl = Uri.parse(
+                                            'sms:$cleanPhone',
                                           );
+                                          try {
+                                            // Always try to launch, don't rely solely on canLaunchUrl
+                                            // as it's not always reliable on Android
+                                            await url_launcher.launchUrl(
+                                              smsUrl,
+                                            );
+                                          } catch (e) {
+                                            if (mounted) {
+                                              Logger.error(
+                                                'Error texting ${contact.name}: $e',
+                                                e,
+                                              );
+                                              ScaffoldMessenger.of(
+                                                context,
+                                              ).showSnackBar(
+                                                SnackBar(
+                                                  content: Text(
+                                                    'Unable to send SMS to ${contact.name}. Please try again.',
+                                                  ),
+                                                  backgroundColor: Colors.red,
+                                                ),
+                                              );
+                                            }
+                                          }
                                         },
                                         child: Container(
                                           padding: const EdgeInsets.all(8),
@@ -4556,6 +5111,41 @@ class _HomeScreenState extends State<HomeScreen> {
                                           child: const Icon(
                                             Icons.sms,
                                             color: Color(0xFF2196F3),
+                                            size: 18,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      // MESSAGE button (for chat)
+                                      GestureDetector(
+                                        onTap: () {
+                                          // Navigate to chat with this contact
+                                          ScaffoldMessenger.of(
+                                            context,
+                                          ).showSnackBar(
+                                            SnackBar(
+                                              content: Text(
+                                                'Opening chat with ${contact.name}...',
+                                              ),
+                                              backgroundColor: const Color(
+                                                0xFFFF9800,
+                                              ),
+                                            ),
+                                          );
+                                        },
+                                        child: Container(
+                                          padding: const EdgeInsets.all(8),
+                                          decoration: BoxDecoration(
+                                            color: const Color(
+                                              0xFFFF9800,
+                                            ).withValues(alpha: 0.2),
+                                            borderRadius: BorderRadius.circular(
+                                              8,
+                                            ),
+                                          ),
+                                          child: const Icon(
+                                            Icons.message,
+                                            color: Color(0xFFFF9800),
                                             size: 18,
                                           ),
                                         ),
@@ -4622,6 +5212,16 @@ class _HomeScreenState extends State<HomeScreen> {
             MaterialPageRoute(
               builder: (context) => ChatScreen(userName: userName),
             ),
+          );
+        } else if (label == 'History') {
+          Navigator.push(
+            context,
+            MaterialPageRoute(builder: (context) => const HistoryScreen()),
+          );
+        } else if (label == 'Profile') {
+          Navigator.push(
+            context,
+            MaterialPageRoute(builder: (context) => const ProfileScreen()),
           );
         }
       },
@@ -4690,6 +5290,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       .sendSOSCallsToAllContacts(
                         position.latitude,
                         position.longitude,
+                        allContacts,
                       );
 
                   final contactsNotified = result['successCount'] ?? 0;
