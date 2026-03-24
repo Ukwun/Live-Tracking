@@ -2,6 +2,10 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as Math;
+import 'dart:ui';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
@@ -22,13 +26,31 @@ import 'screens/chat_screen.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Firebase.initializeApp();
 
-  // Initialize notifications - MUST await to ensure handlers are ready
-  await NotificationService().initializeNotifications();
+  try {
+    // Initialize Firebase with timeout (max 10 seconds)
+    await Firebase.initializeApp(
+      options: const FirebaseOptions(
+        apiKey: "AIzaSyA1cZ0MhR8EpScwiGb6mmSxbkGbNIM4nyA",
+        projectId: "steve-finder",
+        storageBucket: "steve-finder.firebasestorage.app",
+        messagingSenderId: "208356247367",
+        appId: "1:208356247367:web:YOUR_WEB_APP_ID",
+      ),
+    ).timeout(const Duration(seconds: 10));
 
-  // Note: LocalNotificationHandler will be initialized in HomeScreen
-  // because it needs BuildContext for navigation on notification tap
+    debugPrint('✅ Firebase initialized');
+  } catch (e) {
+    debugPrint('⚠️  Firebase initialization failed: $e');
+    debugPrint('App will attempt to continue without Firebase');
+  }
+
+  try {
+    // Initialize notifications in background
+    NotificationService().initializeNotifications().ignore();
+  } catch (e) {
+    debugPrint('⚠️  Notification init error: $e');
+  }
 
   runApp(const SteveFinder());
 }
@@ -85,13 +107,44 @@ class SafeZone {
 
   // Check if a position is within this zone
   Future<bool> isPositionInZone(Position position) async {
-    final distance = Geolocator.distanceBetween(
-      latitude,
-      longitude,
-      position.latitude,
-      position.longitude,
-    );
+    final distance = kIsWeb
+        ? await _calculateDistanceWeb(
+            latitude,
+            longitude,
+            position.latitude,
+            position.longitude,
+          )
+        : Geolocator.distanceBetween(
+            latitude,
+            longitude,
+            position.latitude,
+            position.longitude,
+          );
     return distance <= radiusMeters;
+  }
+
+  // Haversine distance calculation for web
+  Future<double> _calculateDistanceWeb(
+    double lat1,
+    double lon1,
+    double lat2,
+    double lon2,
+  ) async {
+    const double earthRadiusKm = 6371;
+    final dLat = _toRad(lat2 - lat1);
+    final dLon = _toRad(lon2 - lon1);
+    final a =
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(_toRad(lat1)) *
+            Math.cos(_toRad(lat2)) *
+            Math.sin(dLon / 2) *
+            Math.sin(dLon / 2);
+    final c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return earthRadiusKm * c * 1000; // Return in meters
+  }
+
+  double _toRad(double degree) {
+    return degree * Math.pi / 180;
   }
 
   @override
@@ -160,19 +213,32 @@ class LocationService {
   final FirebaseService _firebaseService = FirebaseService();
 
   Future<bool> requestLocationPermission() async {
-    final permission = await Geolocator.checkPermission();
-    if (permission == LocationPermission.denied) {
-      final result = await Geolocator.requestPermission();
-      return result == LocationPermission.always ||
-          result == LocationPermission.whileInUse;
-    } else if (permission == LocationPermission.deniedForever) {
-      await Geolocator.openLocationSettings();
+    if (kIsWeb) {
+      Logger.info('Location permissions not available on web');
       return false;
     }
-    return true;
+    try {
+      final permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        final result = await Geolocator.requestPermission();
+        return result == LocationPermission.always ||
+            result == LocationPermission.whileInUse;
+      } else if (permission == LocationPermission.deniedForever) {
+        await Geolocator.openLocationSettings();
+        return false;
+      }
+      return true;
+    } catch (e) {
+      Logger.error('Error requesting location permission', e);
+      return false;
+    }
   }
 
   Future<Position?> getCurrentLocation() async {
+    if (kIsWeb) {
+      Logger.info('Location not available on web');
+      return null;
+    }
     try {
       final hasPermission = await requestLocationPermission();
       if (!hasPermission) return null;
@@ -189,6 +255,10 @@ class LocationService {
   }
 
   Stream<Position> getLocationStream() {
+    if (kIsWeb) {
+      Logger.info('Location stream not available on web');
+      return const Stream.empty();
+    }
     _positionStream ??= Geolocator.getPositionStream(
       locationSettings: const LocationSettings(
         accuracy: LocationAccuracy.high,
@@ -204,7 +274,30 @@ class LocationService {
     double lat2,
     double lon2,
   ) async {
-    return Geolocator.distanceBetween(lat1, lon1, lat2, lon2);
+    if (kIsWeb) {
+      // Simple distance calculation for web
+      const double earthRadiusKm = 6371;
+      final dLat = _toRad(lat2 - lat1);
+      final dLon = _toRad(lon2 - lon1);
+      final a =
+          Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+          Math.cos(_toRad(lat1)) *
+              Math.cos(_toRad(lat2)) *
+              Math.sin(dLon / 2) *
+              Math.sin(dLon / 2);
+      final c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      return earthRadiusKm * c * 1000; // Return in meters
+    }
+    try {
+      return Geolocator.distanceBetween(lat1, lon1, lat2, lon2);
+    } catch (e) {
+      Logger.error('Error calculating distance', e);
+      return 0;
+    }
+  }
+
+  double _toRad(double degree) {
+    return degree * Math.pi / 180;
   }
 
   // Real-time location sync - updates Firestore every 30 seconds
@@ -853,6 +946,12 @@ class NotificationService {
   // Initialize notifications
   Future<void> initializeNotifications() async {
     try {
+      // Skip Firebase Messaging on web - it's not supported
+      if (kIsWeb) {
+        Logger.info('Skipping Firebase Messaging on web platform');
+        return;
+      }
+
       // Request permission
       final settings = await _messaging.requestPermission(
         alert: true,
@@ -1219,6 +1318,70 @@ class LocalNotificationHandler {
   }
 }
 
+// ============== ERROR INITIALIZATION APP ==============
+// Displays if there's a fatal error during app initialization
+class ErrorInitializationApp extends StatelessWidget {
+  final Object error;
+
+  ErrorInitializationApp({super.key, required this.error});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      home: Scaffold(
+        body: Container(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [Color(0xFFD32F2F), Color(0xFF430A0A)],
+            ),
+          ),
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  const Icon(
+                    Icons.error_outline,
+                    color: Colors.white,
+                    size: 80,
+                  ),
+                  const SizedBox(height: 24),
+                  const Text(
+                    'Initialization Error',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 24,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    'Error: ${error.toString()}',
+                    style: const TextStyle(color: Colors.white70, fontSize: 14),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 24),
+                  ElevatedButton(
+                    onPressed: () {
+                      // Try to restart the app
+                      exit(0);
+                    },
+                    child: const Text('Restart App'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class SteveFinder extends StatelessWidget {
   const SteveFinder({super.key});
 
@@ -1263,23 +1426,47 @@ class _AppInitializationScreenState extends State<AppInitializationScreen>
   }
 
   Future<Widget> _determineNextScreen() async {
-    // Add delay for splash screen visibility
-    await Future.delayed(const Duration(milliseconds: 800));
+    try {
+      // Give Firebase extra time to initialize after app startup
+      debugPrint('⏳ Waiting for Firebase to initialize...');
+      await Future.delayed(const Duration(seconds: 2));
 
-    // Check if user is already logged in
-    final currentUser = FirebaseAuth.instance.currentUser;
-    if (currentUser != null) {
-      return const HomeScreen();
-    }
+      debugPrint('📱 Determining next screen...');
 
-    // Check if user has already seen the intro
-    final prefs = await SharedPreferences.getInstance();
-    final hasSeenIntro = prefs.getBool('hasSeenIntro') ?? false;
+      // Try to access Firebase - it might not be initialized yet
+      User? currentUser;
+      try {
+        currentUser = FirebaseAuth.instance.currentUser;
+        debugPrint('🔐 Firebase Auth available, checking user...');
+      } catch (firebaseError) {
+        debugPrint('⚠️  Firebase Auth not available yet: $firebaseError');
+        debugPrint('📖 Checking SharedPreferences for intro state...');
+      }
 
-    if (hasSeenIntro) {
-      return const AuthScreen();
-    } else {
-      return const IntroScreen();
+      if (currentUser != null) {
+        debugPrint('✅ User already logged in: ${currentUser.email}');
+        return const HomeScreen();
+      }
+
+      // Check if user has already seen the intro
+      debugPrint('📖 Checking if user has seen intro...');
+      final prefs = await SharedPreferences.getInstance();
+      final hasSeenIntro = prefs.getBool('hasSeenIntro') ?? false;
+
+      if (hasSeenIntro) {
+        debugPrint('✅ User has seen intro, showing auth screen');
+        return const AuthScreen();
+      } else {
+        debugPrint('✅ First time user, showing intro screen');
+        return const IntroScreen();
+      }
+    } catch (e, st) {
+      debugPrint('❌ Error determining next screen: $e');
+      debugPrint('Stack: $st');
+      // Return error screen with details
+      return _buildErrorScreenWidget(
+        'Initialization error: $e\n\nTry restarting the app.',
+      );
     }
   }
 
@@ -1288,13 +1475,103 @@ class _AppInitializationScreenState extends State<AppInitializationScreen>
     return FutureBuilder<Widget>(
       future: _nextScreen,
       builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.done &&
-            snapshot.hasData) {
-          return snapshot.data!;
+        debugPrint('📊 FutureBuilder State: ${snapshot.connectionState}');
+
+        if (snapshot.hasError) {
+          debugPrint('⚠️  FutureBuilder Error: ${snapshot.error}');
+          return _buildErrorScreen(snapshot.error.toString());
+        }
+
+        if (snapshot.connectionState == ConnectionState.done) {
+          if (snapshot.hasData) {
+            debugPrint('✅ FutureBuilder Done - showing next screen');
+            return snapshot.data!;
+          } else {
+            debugPrint('⚠️  FutureBuilder has no data');
+            return _buildErrorScreen('No screen data available');
+          }
         } else {
+          debugPrint('⏳ FutureBuilder Loading - showing splash screen');
           return _buildSplashScreen();
         }
       },
+    );
+  }
+
+  Widget _buildErrorScreen(String error) {
+    return Scaffold(
+      body: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xFFD32F2F), Color(0xFF430A0A)],
+          ),
+        ),
+        child: Center(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              const Icon(Icons.error_outline, color: Colors.white, size: 64),
+              const SizedBox(height: 20),
+              const Text(
+                'Initialization Error',
+                style: TextStyle(color: Colors.white, fontSize: 20),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                'Please restart the app',
+                style: TextStyle(color: Colors.white70, fontSize: 14),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildErrorScreenWidget(String error) {
+    return Scaffold(
+      body: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xFFD32F2F), Color(0xFF430A0A)],
+          ),
+        ),
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                const Icon(Icons.error_outline, color: Colors.white, size: 64),
+                const SizedBox(height: 20),
+                const Text(
+                  'Error',
+                  style: TextStyle(color: Colors.white, fontSize: 20),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  error,
+                  style: const TextStyle(color: Colors.white70, fontSize: 14),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 20),
+                ElevatedButton(
+                  onPressed: () {
+                    // Restart the app
+                    exit(0);
+                  },
+                  child: const Text('Restart'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -1686,16 +1963,16 @@ class _Intro2State extends State<Intro2> with SingleTickerProviderStateMixin {
       body: Stack(
         children: [
           // Background image with fade-in
-          FadeTransition(
-            opacity: Tween<double>(begin: 0.3, end: 1.0).animate(
-              CurvedAnimation(
-                parent: _animationController,
-                curve: Curves.easeIn,
+          Positioned(
+            left: -68,
+            top: 0,
+            child: FadeTransition(
+              opacity: Tween<double>(begin: 0.3, end: 1.0).animate(
+                CurvedAnimation(
+                  parent: _animationController,
+                  curve: Curves.easeIn,
+                ),
               ),
-            ),
-            child: Positioned(
-              left: -68,
-              top: 0,
               child: Container(
                 width: 634,
                 height: 634,
@@ -2041,16 +2318,16 @@ class _Intro3State extends State<Intro3> with SingleTickerProviderStateMixin {
       body: Stack(
         children: [
           // Background image with fade-in
-          FadeTransition(
-            opacity: Tween<double>(begin: 0.4, end: 1.0).animate(
-              CurvedAnimation(
-                parent: _animationController,
-                curve: Curves.easeIn,
+          Positioned(
+            left: 0,
+            top: 0,
+            child: FadeTransition(
+              opacity: Tween<double>(begin: 0.4, end: 1.0).animate(
+                CurvedAnimation(
+                  parent: _animationController,
+                  curve: Curves.easeIn,
+                ),
               ),
-            ),
-            child: Positioned(
-              left: 0,
-              top: 0,
               child: Container(
                 width: 402,
                 height: 634,
@@ -2304,16 +2581,16 @@ class _Intro4State extends State<Intro4> with SingleTickerProviderStateMixin {
                 ),
               ),
               // Background image with fade
-              FadeTransition(
-                opacity: Tween<double>(begin: 0.4, end: 1.0).animate(
-                  CurvedAnimation(
-                    parent: _animationController,
-                    curve: Curves.easeIn,
+              Positioned(
+                left: 0,
+                top: 0,
+                child: FadeTransition(
+                  opacity: Tween<double>(begin: 0.4, end: 1.0).animate(
+                    CurvedAnimation(
+                      parent: _animationController,
+                      curve: Curves.easeIn,
+                    ),
                   ),
-                ),
-                child: Positioned(
-                  left: 0,
-                  top: 0,
                   child: Container(
                     width: 634,
                     height: 634,
@@ -4511,22 +4788,52 @@ class _MapScreenState extends State<MapScreen> {
         ),
       ),
       body: _currentPosition != null
-          ? GoogleMap(
-              initialCameraPosition: CameraPosition(
-                target: LatLng(
-                  _currentPosition!.latitude,
-                  _currentPosition!.longitude,
-                ),
-                zoom: 14,
-              ),
-              markers: _markers,
-              onMapCreated: (controller) {
-                _mapController = controller;
-              },
-              myLocationEnabled: true,
-              myLocationButtonEnabled: true,
-              zoomControlsEnabled: true,
-            )
+          ? kIsWeb
+                ? Center(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Icon(Icons.map, color: Colors.white, size: 64),
+                        const SizedBox(height: 16),
+                        const Text(
+                          'Live Map',
+                          style: TextStyle(color: Colors.white, fontSize: 18),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          'Location: ${_currentPosition!.latitude.toStringAsFixed(2)}, ${_currentPosition!.longitude.toStringAsFixed(2)}',
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 14,
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                        Text(
+                          'Markers: ${_markers.length}',
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 14,
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                : GoogleMap(
+                    initialCameraPosition: CameraPosition(
+                      target: LatLng(
+                        _currentPosition!.latitude,
+                        _currentPosition!.longitude,
+                      ),
+                      zoom: 14,
+                    ),
+                    markers: _markers,
+                    onMapCreated: (controller) {
+                      _mapController = controller;
+                    },
+                    myLocationEnabled: true,
+                    myLocationButtonEnabled: true,
+                    zoomControlsEnabled: true,
+                  )
           : Center(
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
@@ -4605,20 +4912,34 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
-    // Initialize all contacts with mock contacts immediately
-    allContacts = List.from(trackedContacts);
-    _initializeMap();
-    // Initialize local notifications with context for navigation
-    Future.microtask(() {
-      if (mounted) {
-        LocalNotificationHandler().initializeLocalNotifications(context);
-      }
-      // Start continuous location updates to Firestore every 30 seconds
-      // This automatically checks geofences every sync
-      LocationService().startContinuousLocationUpdates();
-      // Load emergency contacts from Firestore
-      _loadEmergencyContacts();
-    });
+    try {
+      // Initialize all contacts with mock contacts immediately
+      allContacts = List.from(trackedContacts);
+      _initializeMap();
+      // Initialize local notifications with context for navigation
+      Future.microtask(() {
+        try {
+          if (mounted) {
+            LocalNotificationHandler().initializeLocalNotifications(context);
+          }
+          // Start continuous location updates to Firestore every 30 seconds
+          // This automatically checks geofences every sync
+          if (!kIsWeb) {
+            LocationService().startContinuousLocationUpdates();
+          } else {
+            Logger.info('Skipping location updates on web platform');
+          }
+          // Load emergency contacts from Firestore
+          _loadEmergencyContacts();
+        } catch (e) {
+          Logger.error('Error in HomeScreen microtask', e);
+          // Continue anyway - app should still function
+        }
+      });
+    } catch (e) {
+      Logger.error('Error in HomeScreen initState', e);
+      // Continue anyway
+    }
   }
 
   // Load emergency contacts from Firestore and add them to the list
@@ -4655,6 +4976,15 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _initializeMap() async {
     try {
+      if (kIsWeb) {
+        // Use default location on web
+        setState(() {
+          _userLocation = const LatLng(40.7128, -74.0060);
+        });
+        _createMarkers();
+        return;
+      }
+
       final position = await Geolocator.getCurrentPosition(
         desiredAccuracy: LocationAccuracy.high,
       );
@@ -4757,20 +5087,49 @@ class _HomeScreenState extends State<HomeScreen> {
               ? SizedBox.expand(
                   child: Container(
                     color: const Color.fromARGB(255, 30, 40, 60),
-                    child: GoogleMap(
-                      onMapCreated: (controller) {
-                        _mapController = controller;
-                      },
-                      initialCameraPosition: CameraPosition(
-                        target: _userLocation!,
-                        zoom: 12,
-                      ),
-                      markers: _markers,
-                      myLocationEnabled: true,
-                      myLocationButtonEnabled: false,
-                      zoomControlsEnabled: false,
-                      mapToolbarEnabled: false,
-                    ),
+                    child: kIsWeb
+                        ? Center(
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                const Icon(
+                                  Icons.location_on,
+                                  color: Colors.white,
+                                  size: 64,
+                                ),
+                                const SizedBox(height: 16),
+                                Text(
+                                  'Live Tracking - ${allContacts.length} Contacts',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 18,
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  'Location: ${_userLocation!.latitude.toStringAsFixed(2)}, ${_userLocation!.longitude.toStringAsFixed(2)}',
+                                  style: const TextStyle(
+                                    color: Colors.white70,
+                                    fontSize: 14,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        : GoogleMap(
+                            onMapCreated: (controller) {
+                              _mapController = controller;
+                            },
+                            initialCameraPosition: CameraPosition(
+                              target: _userLocation!,
+                              zoom: 12,
+                            ),
+                            markers: _markers,
+                            myLocationEnabled: true,
+                            myLocationButtonEnabled: false,
+                            zoomControlsEnabled: false,
+                            mapToolbarEnabled: false,
+                          ),
                   ),
                 )
               : SizedBox.expand(

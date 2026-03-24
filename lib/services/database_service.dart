@@ -93,6 +93,8 @@ class DatabaseService {
           .collection('users')
           .doc(userId)
           .collection('emergencyContacts')
+          .orderBy('createdAt', descending: true)
+          .limit(100) // Maximum 100 contacts to prevent memory issues
           .snapshots();
     }
     return const Stream.empty();
