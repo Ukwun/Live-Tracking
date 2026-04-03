@@ -5,13 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:url_launcher/url_launcher.dart' as url_launcher;
 import 'package:shared_preferences/shared_preferences.dart';
-import 'constants/app_constants.dart';
-import 'utils/validators.dart';
 import 'utils/logger.dart';
-import 'utils/error_handler.dart';
-import 'utils/dialog_util.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();

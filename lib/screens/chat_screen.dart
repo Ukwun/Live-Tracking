@@ -7,10 +7,7 @@ import '../services/chatbot_service.dart';
 class ChatScreen extends StatefulWidget {
   final String userName;
 
-  const ChatScreen({
-    super.key,
-    required this.userName,
-  });
+  const ChatScreen({super.key, required this.userName});
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -105,12 +102,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   colors: [Colors.blue.shade400, Colors.blue.shade800],
                 ),
               ),
-              child: Center(
-                child: Text(
-                  '🤖',
-                  style: TextStyle(fontSize: 20),
-                ),
-              ),
+              child: Center(child: Text('🤖', style: TextStyle(fontSize: 20))),
             ),
             SizedBox(width: 12),
             Column(
@@ -207,41 +199,46 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
 
           // Input Field
-          Container(
-            padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              border: Border(top: BorderSide(color: Colors.grey.shade200)),
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _messageController,
-                    onSubmitted: (_) => _sendMessage(),
-                    decoration: InputDecoration(
-                      hintText: 'Ask me anything...',
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(24),
-                        borderSide: BorderSide(color: Colors.grey.shade300),
+          SafeArea(
+            top: false,
+            child: Container(
+              padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                border: Border(top: BorderSide(color: Colors.grey.shade200)),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _messageController,
+                      onSubmitted: (_) => _sendMessage(),
+                      decoration: InputDecoration(
+                        hintText: 'Ask me anything...',
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(24),
+                          borderSide: BorderSide(color: Colors.grey.shade300),
+                        ),
+                        contentPadding: EdgeInsets.symmetric(
+                          horizontal: 20,
+                          vertical: 12,
+                        ),
+                        filled: true,
+                        fillColor: Colors.grey.shade100,
                       ),
-                      contentPadding:
-                          EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-                      filled: true,
-                      fillColor: Colors.grey.shade100,
+                      maxLines: null,
+                      textInputAction: TextInputAction.send,
                     ),
-                    maxLines: null,
-                    textInputAction: TextInputAction.send,
                   ),
-                ),
-                SizedBox(width: 8),
-                FloatingActionButton(
-                  mini: true,
-                  onPressed: _sendMessage,
-                  backgroundColor: Colors.blue.shade600,
-                  child: Icon(Icons.send),
-                ),
-              ],
+                  SizedBox(width: 8),
+                  FloatingActionButton(
+                    mini: true,
+                    onPressed: _sendMessage,
+                    backgroundColor: Colors.blue.shade600,
+                    child: Icon(Icons.send),
+                  ),
+                ],
+              ),
             ),
           ),
         ],
@@ -268,8 +265,9 @@ class _ChatBubble extends StatelessWidget {
     return Padding(
       padding: EdgeInsets.symmetric(vertical: 8),
       child: Row(
-        mainAxisAlignment:
-            isUser ? MainAxisAlignment.end : MainAxisAlignment.start,
+        mainAxisAlignment: isUser
+            ? MainAxisAlignment.end
+            : MainAxisAlignment.start,
         children: [
           if (!isUser)
             Container(
@@ -281,15 +279,14 @@ class _ChatBubble extends StatelessWidget {
                   colors: [Colors.blue.shade400, Colors.blue.shade700],
                 ),
               ),
-              child: Center(
-                child: Text('🤖', style: TextStyle(fontSize: 16)),
-              ),
+              child: Center(child: Text('🤖', style: TextStyle(fontSize: 16))),
             ),
           if (!isUser) SizedBox(width: 8),
           Flexible(
             child: Column(
-              crossAxisAlignment:
-                  isUser ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+              crossAxisAlignment: isUser
+                  ? CrossAxisAlignment.end
+                  : CrossAxisAlignment.start,
               children: [
                 Container(
                   padding: EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -309,8 +306,11 @@ class _ChatBubble extends StatelessWidget {
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(Icons.shield_sharp,
-                                  size: 14, color: Colors.green.shade600),
+                              Icon(
+                                Icons.shield_sharp,
+                                size: 14,
+                                color: Colors.green.shade600,
+                              ),
                               SizedBox(width: 4),
                               Text(
                                 'Safety Tip',
@@ -338,10 +338,7 @@ class _ChatBubble extends StatelessWidget {
                   padding: EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                   child: Text(
                     DateFormat('HH:mm').format(message.timestamp),
-                    style: TextStyle(
-                      color: Colors.grey.shade500,
-                      fontSize: 12,
-                    ),
+                    style: TextStyle(color: Colors.grey.shade500, fontSize: 12),
                   ),
                 ),
               ],
@@ -358,9 +355,7 @@ class _ChatBubble extends StatelessWidget {
                   colors: [Colors.green.shade400, Colors.green.shade700],
                 ),
               ),
-              child: Center(
-                child: Text('👤', style: TextStyle(fontSize: 16)),
-              ),
+              child: Center(child: Text('👤', style: TextStyle(fontSize: 16))),
             ),
         ],
       ),
@@ -404,8 +399,10 @@ class _TypingDotState extends State<_TypingDot>
   @override
   Widget build(BuildContext context) {
     return ScaleTransition(
-      scale: Tween(begin: 1.0, end: 0.6)
-          .animate(CurvedAnimation(parent: _controller, curve: Curves.easeInOut)),
+      scale: Tween(
+        begin: 1.0,
+        end: 0.6,
+      ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeInOut)),
       child: Container(
         width: 8,
         height: 8,
@@ -423,10 +420,7 @@ class _TypingDotState extends State<_TypingDot>
 class ChatbotFloatingButton extends StatelessWidget {
   final String userName;
 
-  const ChatbotFloatingButton({
-    super.key,
-    required this.userName,
-  });
+  const ChatbotFloatingButton({super.key, required this.userName});
 
   @override
   Widget build(BuildContext context) {

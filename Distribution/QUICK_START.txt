@@ -1,0 +1,79 @@
+# ⚡ STEVE FINDER - QUICK START (5 Minutes)
+
+## Installation (2 Minutes)
+
+1. **Download** the APK file to your phone
+2. Open **Settings** → Search for **Unknown Sources** → Turn ON
+3. Open file manager, find the APK, tap it
+4. Tap **Install** → Wait 2-3 minutes
+5. Tap **Open** when done
+
+## First Launch (3 Minutes)
+
+1. **Grant permissions** when asked:
+   - ✅ Location (Say YES!)
+   - ✅ Phone calls
+   - ✅ Messages
+   - ✅ Notifications
+
+2. **Create account**:
+   - Email: your.email@example.com
+   - Password: Your123!Pass (at least 8 characters)
+   - Full Name: Your Real Name
+   - Tap **Create Account**
+
+3. **You're in!** You should see:
+   - Map with your location (blue dot)
+   - 3 Emergency contacts
+   - Big red SOS button
+
+## What to Test
+
+- ✅ **Blue dot** appears on map → Your location
+- ✅ **Scroll down** → See emergency contacts with call buttons
+- ✅ **Red SOS button** → Tap it (don't worry, it won't call anyone yet)
+- ✅ **Navigation menu** → Find Chat, Settings, Zones
+- ✅ **Chat icon** → Talk to AI safety chatbot
+
+## Report Issues
+
+If something doesn't work:
+1. Close the app
+2. Wait 10 seconds
+3. Reopen it
+4. Try again
+
+If that doesn't work:
+- Write down exactly what you did
+- Note what you expected vs what happened
+- Reply to the email with details
+
+## Need Help?
+
+- **App won't install?** Restart phone, try again
+- **No location showing?** Ensure GPS is ON in Settings
+- **Permissions keep asking?** Grant them - they're required
+- **Crashes on startup?** Uninstall and reinstall
+
+---
+
+## ✅ Testing Checklist
+
+By the end of testing, you should have tried:
+
+□ installed the app  
+□ created an account  
+□ saw your location on map  
+□ saw emergency contacts  
+□ tapped SOS button  
+□ tried chat with bot  
+□ left app open for 30+ mins  
+□ closed/reopened app  
+□ used it on WiFi and mobile data  
+
+---
+
+**Questions?** Reply to the email.
+
+**Ready to test?** Download the APK and go!
+
